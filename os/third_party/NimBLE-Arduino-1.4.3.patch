@@ -1,0 +1,373 @@
+--- a/src/NimBLEAdvertising.cpp
++++ b/src/NimBLEAdvertising.cpp
+@@ -1,3 +1,4 @@
++extern "C" int pocket_advertising();
+ /*
+  * NimBLEAdvertising.cpp
+  *
+@@ -427,6 +428,7 @@
+     if(pServer != nullptr) {
+         if(!pServer->m_gattsStarted){
+             pServer->start();
++            if (!pServer->m_gattsStarted) return false;
+         } else if(pServer->getConnectedCount() >= NIMBLE_MAX_CONNECTIONS) {
+             NIMBLE_LOGE(LOG_TAG, "Max connections reached - not advertising");
+             return false;
+@@ -504,7 +506,7 @@
+                                                    (m_advData.num_uuids16 + 1) * sizeof(ble_uuid16_t))))
+                 {
+                     NIMBLE_LOGC(LOG_TAG, "Error, no mem");
+-                    abort();
++                    return false;
+                 }
+                 memcpy((void*)&m_advData.uuids16[m_advData.num_uuids16],
+                        &it.getNative()->u16, sizeof(ble_uuid16_t));
+@@ -523,7 +525,7 @@
+                                                    (m_advData.num_uuids32 + 1) * sizeof(ble_uuid32_t))))
+                 {
+                     NIMBLE_LOGC(LOG_TAG, "Error, no mem");
+-                    abort();
++                    return false;
+                 }
+                 memcpy((void*)&m_advData.uuids32[m_advData.num_uuids32],
+                        &it.getNative()->u32, sizeof(ble_uuid32_t));
+@@ -542,7 +544,7 @@
+                               (m_advData.num_uuids128 + 1) * sizeof(ble_uuid128_t))))
+                 {
+                     NIMBLE_LOGC(LOG_TAG, "Error, no mem");
+-                    abort();
++                    return false;
+                 }
+                 memcpy((void*)&m_advData.uuids128[m_advData.num_uuids128],
+                        &it.getNative()->u128, sizeof(ble_uuid128_t));
+@@ -750,7 +752,7 @@
+     m_advDataSet = false;
+     // If we were advertising forever, restart it now
+     if(m_duration == 0) {
+-        start(m_duration, m_advCompCB);
++        if (pocket_advertising()) start(m_duration, m_advCompCB);
+     } else {
+     // Otherwise we should tell the app that advertising stopped.
+         advCompleteCB();
+--- a/src/NimBLECharacteristic.cpp
++++ b/src/NimBLECharacteristic.cpp
+@@ -51,6 +51,8 @@
+     m_uuid        = uuid;
+     m_handle      = NULL_HANDLE;
+     m_properties  = properties;
++    if (properties & (BLE_GATT_CHR_F_NOTIFY | BLE_GATT_CHR_F_INDICATE))
++        m_subscribedVec.reserve(CONFIG_BT_NIMBLE_MAX_CONNECTIONS);
+     m_pCallbacks  = &defaultCallback;
+     m_pService    = pService;
+     m_removed     = 0;
+--- a/src/NimBLEDevice.cpp
++++ b/src/NimBLEDevice.cpp
+@@ -1,3 +1,5 @@
++extern "C" void pocket_ble_shortage();
++extern "C" int pocket_host_room();
+ /*
+  * NimBLEDevice.cpp
+  *
+@@ -793,7 +795,7 @@
+ 
+     /* Make sure we have proper identity address set (public preferred) */
+     int rc = ble_hs_util_ensure_addr(0);
+-    assert(rc == 0);
++    if (rc) return;
+ 
+ #ifndef ESP_PLATFORM
+     rc = ble_hs_id_infer_auto(m_own_addr_type, &m_own_addr_type);
+@@ -846,30 +848,27 @@
+  */
+ /* STATIC */
+ void NimBLEDevice::init(const std::string &deviceName) {
++    auto failed=[](esp_err_t status) {
++        if(status==ESP_ERR_NO_MEM) pocket_ble_shortage();
++        return status!=ESP_OK;
++    };
+     if(!initialized){
+         int rc=0;
+ #ifdef ESP_PLATFORM
+-        esp_err_t errRc = ESP_OK;
++
+ 
+ #ifdef CONFIG_ENABLE_ARDUINO_DEPENDS
+         // make sure the linker includes esp32-hal-bt.c so Arduino init doesn't release BLE memory.
+         btStarted();
+ #endif
+ 
+-        errRc = nvs_flash_init();
+-
+-        if (errRc == ESP_ERR_NVS_NO_FREE_PAGES || errRc == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+-            ESP_ERROR_CHECK(nvs_flash_erase());
+-            errRc = nvs_flash_init();
+-        }
+-
+-        ESP_ERROR_CHECK(errRc);
+-
++        if (nvs_flash_init()!=ESP_OK) return;
+         esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
+ 
+         esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+ #if  defined (CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32S3)
+         bt_cfg.bluetooth_mode = ESP_BT_MODE_BLE;
++        bt_cfg.ble_max_act = 3;
+ #else
+         bt_cfg.mode = ESP_BT_MODE_BLE;
+         bt_cfg.ble_max_conn = CONFIG_BT_NIMBLE_MAX_CONNECTIONS;
+@@ -877,12 +876,23 @@
+         bt_cfg.normal_adv_size = m_scanDuplicateSize;
+         bt_cfg.scan_duplicate_type = m_scanFilterMode;
+ 
+-        ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
+-        ESP_ERROR_CHECK(esp_bt_controller_enable(ESP_BT_MODE_BLE));
+-        ESP_ERROR_CHECK(esp_nimble_hci_init());
+-#endif
+-        nimble_port_init();
+-
++        if (failed(esp_bt_controller_init(&bt_cfg))) return;
++        if (failed(esp_bt_controller_enable(ESP_BT_MODE_BLE))) {
++            esp_bt_controller_deinit();
++            return;
++        }
++        if (failed(esp_nimble_hci_init())) {
++            esp_bt_controller_disable();
++            esp_bt_controller_deinit();
++            return;
++        }
++#endif
++        // The FreeRTOS NPL port uses asserting queue and semaphore
++        // constructors. Check remaining headroom before entering it.
++        if (!pocket_host_room() || failed(nimble_port_init())) {
++            esp_nimble_hci_and_controller_deinit();
++            return;
++        }
+         // Setup callbacks for host events
+         ble_hs_cfg.reset_cb = NimBLEDevice::onReset;
+         ble_hs_cfg.sync_cb = NimBLEDevice::onSync;
+@@ -899,16 +909,29 @@
+ 
+         // Set the device name.
+         rc = ble_svc_gap_device_name_set(deviceName.c_str());
+-        assert(rc == 0);
++        if (rc) {
++            nimble_port_deinit();
++            esp_nimble_hci_and_controller_deinit();
++            return;
++        }
+ 
+         ble_store_config_init();
+ 
+-        nimble_port_freertos_init(NimBLEDevice::host_task);
++        if (failed(esp_nimble_enable((void*)NimBLEDevice::host_task))) {
++            nimble_port_deinit();
++            esp_nimble_hci_and_controller_deinit();
++            return;
++        }
+     }
+ 
+     // Wait for host and controller to sync before returning and accepting new tasks
++    TickType_t start=xTaskGetTickCount();
+     while(!m_synced){
+-        taskYIELD();
++        if (TickType_t(xTaskGetTickCount()-start) >= pdMS_TO_TICKS(1800)) {
++            NimBLEDevice::deinit(true);
++            return;
++        }
++        vTaskDelay(1);
+     }
+ 
+     initialized = true; // Set the initialization flag to ensure we are only initialized once.
+--- a/src/NimBLEServer.cpp
++++ b/src/NimBLEServer.cpp
+@@ -1,3 +1,5 @@
++extern "C" int pocket_advertising();
++extern "C" void pocket_ble_shortage();
+ /*
+  * NimBLEServer.cpp
+  *
+@@ -38,6 +40,7 @@
+  * the NimBLEDevice class.
+  */
+ NimBLEServer::NimBLEServer() {
++    m_connectedPeersVec.reserve(CONFIG_BT_NIMBLE_MAX_CONNECTIONS);
+     memset(m_indWait, BLE_HS_CONN_HANDLE_NONE, sizeof(m_indWait));
+ //    m_svcChgChrHdl          = 0xffff; // Future Use
+     m_pServerCallbacks      = &defaultCallbacks;
+@@ -188,7 +191,8 @@
+     if (rc != 0) {
+         NIMBLE_LOGE(LOG_TAG, "ble_gatts_start; rc=%d, %s", rc,
+                             NimBLEUtils::returnCodeToString(rc));
+-        abort();
++        if (rc == BLE_HS_ENOMEM) pocket_ble_shortage();
++        return;
+     }
+ 
+ #if CONFIG_NIMBLE_CPP_LOG_LEVEL >= 4
+@@ -354,7 +358,7 @@
+                 /* Connection failed; resume advertising */
+                 NIMBLE_LOGE(LOG_TAG, "Connection failed");
+ #if !CONFIG_BT_NIMBLE_EXT_ADV
+-                NimBLEDevice::startAdvertising();
++                if (pocket_advertising()) NimBLEDevice::startAdvertising();
+ #endif
+             }
+             else {
+@@ -519,7 +523,7 @@
+                 return BLE_GAP_REPEAT_PAIRING_IGNORE;
+             }
+ 
+-            ble_store_util_delete_peer(&desc.peer_id_addr);
++            if (ble_store_util_delete_peer(&desc.peer_id_addr)) return BLE_GAP_REPEAT_PAIRING_IGNORE;
+ 
+             /* Return BLE_GAP_REPEAT_PAIRING_RETRY to indicate that the host should
+              * continue with the pairing operation.
+--- a/src/NimBLEService.cpp
++++ b/src/NimBLEService.cpp
+@@ -1,3 +1,4 @@
++extern "C" void pocket_ble_shortage();
+ /*
+  * NimBLEService.cpp
+  *
+@@ -226,12 +227,14 @@
+ 
+     int rc = ble_gatts_count_cfg((const ble_gatt_svc_def*)m_pSvcDef);
+     if (rc != 0) {
++        if (rc == BLE_HS_ENOMEM) pocket_ble_shortage();
+         NIMBLE_LOGE(LOG_TAG, "ble_gatts_count_cfg failed, rc= %d, %s", rc, NimBLEUtils::returnCodeToString(rc));
+         return false;
+     }
+ 
+     rc = ble_gatts_add_svcs((const ble_gatt_svc_def*)m_pSvcDef);
+     if (rc != 0) {
++        if (rc == BLE_HS_ENOMEM) pocket_ble_shortage();
+         NIMBLE_LOGE(LOG_TAG, "ble_gatts_add_svcs, rc= %d, %s", rc, NimBLEUtils::returnCodeToString(rc));
+         return false;
+ 
+--- a/src/nimble/nimble/host/src/ble_hs_stop.c
++++ b/src/nimble/nimble/host/src/ble_hs_stop.c
+@@ -113,7 +113,7 @@
+     int rc;
+ 
+     rc = ble_gap_terminate_with_conn(conn, BLE_ERR_REM_USER_CONN_TERM);
+-    if (rc == 0) {
++    if (rc == 0 || rc == BLE_HS_EALREADY) {
+         /* Terminate procedure successfully initiated.  Let the GAP event
+          * handler deal with the result.
+          */
+@@ -155,6 +155,7 @@
+     if (event->type == BLE_GAP_EVENT_DISCONNECT ||
+         event->type == BLE_GAP_EVENT_TERM_FAILURE) {
+ 
++        if (!ble_hs_stop_conn_cnt) return 0;
+         ble_hs_stop_conn_cnt--;
+ 
+         if (ble_hs_stop_conn_cnt == 0) {
+@@ -273,6 +274,7 @@
+ void
+ ble_hs_stop_init(void)
+ {
++    ble_hs_stop_conn_cnt = 0;
+ #ifdef MYNEWT
+     ble_npl_callout_init(&ble_hs_stop_terminate_tmo, ble_npl_eventq_dflt_get(),
+                          ble_hs_stop_terminate_timeout_cb, NULL);
+--- a/src/nimble/nimble/host/src/ble_sm.c
++++ b/src/nimble/nimble/host/src/ble_sm.c
+@@ -2632,6 +2632,7 @@
+     return res.app_status;
+ }
+ 
++#include "RemotePair.inc"
+ static int
+ ble_sm_rx(struct ble_l2cap_chan *chan)
+ {
+@@ -2660,6 +2661,7 @@
+     /* Strip L2CAP SM header from the front of the mbuf. */
+     os_mbuf_adj(*om, 1);
+ 
++    if (op == BLE_SM_OP_PAIR_REQ) return pocket_hold_request(conn_handle, om);
+     rx_cb = ble_sm_dispatch_get(op);
+     if (rx_cb != NULL) {
+         memset(&res, 0, sizeof res);
+--- a/src/nimble/nimble/host/src/ble_store_util.c
++++ b/src/nimble/nimble/host/src/ble_store_util.c
+@@ -255,7 +255,7 @@
+         switch (event->overflow.obj_type) {
+         case BLE_STORE_OBJ_TYPE_OUR_SEC:
+         case BLE_STORE_OBJ_TYPE_PEER_SEC:
+-            return ble_gap_unpair_oldest_peer();
++            return ble_gap_unpair_oldest_except(&event->overflow.value->sec.peer_addr);
+         case BLE_STORE_OBJ_TYPE_CCCD:
+             /* Try unpairing oldest peer except current peer */
+             return ble_gap_unpair_oldest_except(&event->overflow.value->cccd.peer_addr);
+--- a/src/nimble/nimble/host/store/config/src/ble_store_nvs.c
++++ b/src/nimble/nimble/host/store/config/src/ble_store_nvs.c
+@@ -32,6 +32,7 @@
+ #include "ble_store_config_priv.h"
+ #include "esp_log.h"
+ #include "nvs.h"
++#include "BondStore.h"
+ #include "../../../src/ble_hs_resolv_priv.h"
+ 
+ 
+@@ -119,14 +120,14 @@
+         return BLE_HS_ESTORE_FAIL;
+     }
+ 
+-    err = nvs_get_blob(nimble_handle, key_string, NULL, &required_size);
++    err = pocket_bond_read(nimble_handle, key_string, NULL, &required_size);
+ 
+     /* if Address pointer for value is NULL, filling of value not needed */
+     if (err != ESP_OK || p_dev_rec == NULL) {
+         goto end;
+     }
+ 
+-    err = nvs_get_blob(nimble_handle, key_string, p_dev_rec,
++    err = pocket_bond_read(nimble_handle, key_string, p_dev_rec,
+                        &required_size);
+ 
+ end:
+@@ -148,7 +149,7 @@
+         return BLE_HS_ESTORE_FAIL;
+     }
+ 
+-    err = nvs_get_blob(nimble_handle, key_string, NULL, &required_size);
++    err = pocket_bond_read(nimble_handle, key_string, NULL, &required_size);
+ 
+     /* if Address pointer for value is NULL, filling of value not needed */
+     if (err != ESP_OK || val == NULL) {
+@@ -156,10 +157,10 @@
+     }
+ 
+     if (obj_type == BLE_STORE_OBJ_TYPE_CCCD) {
+-        err = nvs_get_blob(nimble_handle, key_string, &val->cccd,
++        err = pocket_bond_read(nimble_handle, key_string, &val->cccd,
+                            &required_size);
+     } else {
+-        err = nvs_get_blob(nimble_handle, key_string, &val->sec,
++        err = pocket_bond_read(nimble_handle, key_string, &val->sec,
+                            &required_size);
+     }
+ 
+@@ -301,7 +302,7 @@
+         return BLE_HS_ESTORE_FAIL;
+     }
+ 
+-    err = nvs_set_blob(nimble_handle, key, value, required_size);
++    err = pocket_bond_write(nimble_handle, key, value, required_size);
+     if (err != ESP_OK) {
+         ESP_LOGE(LOG_TAG, "NVS write operation failed !!");
+         goto error;
+--- a/src/nimble/porting/npl/freertos/src/nimble_port_freertos.c
++++ b/src/nimble/porting/npl/freertos/src/nimble_port_freertos.c
+@@ -63,8 +63,8 @@
+      * have separate task for NimBLE host, but since something needs to handle
+      * default queue it is just easier to make separate task which does this.
+      */
+-    xTaskCreatePinnedToCore(host_task, "nimble_host", NIMBLE_HS_STACK_SIZE,
+-                            NULL, (configMAX_PRIORITIES - 4), &host_task_h, NIMBLE_CORE);
++    if (xTaskCreatePinnedToCore(host_task, "nimble_host", NIMBLE_HS_STACK_SIZE,
++                            NULL, (configMAX_PRIORITIES - 4), &host_task_h, NIMBLE_CORE) != pdPASS) return ESP_ERR_NO_MEM;
+     return ESP_OK;
+ 
+ }

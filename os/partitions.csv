@@ -1,0 +1,7 @@
+# Name, Type, SubType, Offset, Size
+nvs, data, nvs, 0x9000, 0x5000
+otadata, data, ota, 0xe000, 0x2000
+app0, app, ota_0, 0x10000, 0x6ed000
+files, data, fat, 0x6fd000, 0x0a3000
+updater, app, ota_1, 0x7a0000, 0x50000
+settings, data, nvs, 0x7f0000, 0x10000
