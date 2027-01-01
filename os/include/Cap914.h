@@ -3,6 +3,12 @@
 #include <stddef.h>
 
 namespace cap914 {
+struct MeshTune {
+ uint32_t khz;
+ uint8_t sf,bw,cr,reserved;
+};
+constexpr uint8_t MeshPresets=22;
+constexpr uint32_t MeshWidths[]={62500,125000,250000,500000};
 void early();
 void identify(bool mounted,bool manualPanel=false);
 bool display();
@@ -20,6 +26,10 @@ uint32_t freqHz(uint8_t region,uint8_t modem,uint16_t slot);
 bool beginTastic(uint8_t region,uint8_t modem,uint16_t slot);
 
 bool beginMesh(uint8_t preset);
+MeshTune meshPreset(uint8_t preset);
+bool meshRange(uint8_t preset,uint8_t bw,uint32_t& first,uint32_t& last);
+bool validMesh(uint8_t preset,const MeshTune& tune);
+bool beginMesh(uint8_t preset,const MeshTune& tune);
 uint8_t meshHint();
 uint8_t presetCount();
 uint8_t meshPathWidth(uint8_t preset);

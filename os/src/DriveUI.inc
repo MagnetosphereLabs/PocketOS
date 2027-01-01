@@ -5,7 +5,7 @@ struct Panel {
  uint32_t checked=0,entered=0,moved=0,retryAt=0;
  View view=Prompt;
  uint8_t row=0,from=0;
- bool opened=false,waiting=true,ejecting=false,retryVisible=false;
+ bool opened=false,waiting=true,ejecting=false,retryVisible=false,usbDetected=false;
 };
 static Panel* panel=nullptr;
 bool exclusive(){return panel&&panel->view==Transfer;}
@@ -35,7 +35,8 @@ void tick(){
  const bool oldHost=d.hostReady,oldRx=d.receiving;const int oldMode=d.mode;const auto oldSize=d.capacity,oldBytes=d.received;
  if(!pdrive::snapshot(d))return;
  const bool ready=d.mode==2&&pdrive::canRetry();
- if(ready!=s.retryVisible){s.retryVisible=ready;dirty=true;}
+ const bool detected=ready&&!d.hostReady&&!d.received&&usbRecognized();
+ if(ready!=s.retryVisible||detected!=s.usbDetected){s.retryVisible=ready;s.usbDetected=detected;dirty=true;}
  if(oldRx!=d.receiving||oldHost!=d.hostReady||oldMode!=d.mode||oldSize!=d.capacity||oldBytes!=d.received)dirty=true;
  if(d.mode>=1&&d.mode<=3){
   if(!exclusive())show(Transfer);
@@ -226,6 +227,9 @@ void draw(){
  if(exclusive()){
   const bool ending=d.mode==3||s.ejecting;
   const bool live=d.mode==2&&!ending,waiting=live&&!d.hostReady,copying=live&&d.receiving;
+  if(waiting&&!copying&&!d.received&&!s.retryAt&&s.retryVisible&&pdrive::canRetry()){
+   usbWaitHelp(s.usbDetected);hint("E = Finish    R = Reconnect");return;
+  }
   center(55+offset,ending?"Finishing transfer":copying?"Receiving files":waiting?"Waiting for computer":live?"USB Drive active":"Preparing drive",Bold,c.fg);
   center(76+offset,copying?"Keep USB connected":waiting?"Connect a USB data cable":live?"Open POCKETDRIVE on your PC":"Keep USB connected",Body,c.muted);
   if(d.received){amount(value,d.received);snprintf(detail,sizeof detail,"%s written",value);}

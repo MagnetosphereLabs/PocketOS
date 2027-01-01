@@ -17,7 +17,7 @@
      int status;
  } ardu_sdcard_t;
  
-@@ -91,8 +92,15 @@
+@@ -91,8 +92,16 @@
   * SD SPI
   * */
  
@@ -25,6 +25,7 @@
 +static bool pocketRetrySector(uint8_t);
 +static bool pocketTimeLeft();
 +static bool pocketWait(SPIClass*);
++static bool pocketProgrammed(SPIClass*);
 +static void pocketReadBlock(SPIClass*, uint8_t*);
 +
  bool sdWait(uint8_t pdrv, int timeout)
@@ -33,7 +34,7 @@
      char resp;
      uint32_t start = millis();
  
-@@ -115,6 +123,7 @@
+@@ -115,6 +124,7 @@
  {
      ardu_sdcard_t * card = s_cards[pdrv];
      digitalWrite(card->ssPin, HIGH);
@@ -41,7 +42,7 @@
  }
  
  bool sdSelectCard(uint8_t pdrv)
-@@ -124,7 +133,7 @@
+@@ -124,7 +134,7 @@
      bool s = sdWait(pdrv, 500);
      if (!s) {
          log_e("Select Failed");
@@ -50,7 +51,7 @@
          return false;
      }
      return true;
-@@ -148,7 +157,7 @@
+@@ -148,7 +158,7 @@
              }
          }
  
@@ -59,7 +60,7 @@
          cmdPacket[0] = cmd | 0x40;
          cmdPacket[1] = arg >> 24;
          cmdPacket[2] = arg >> 16;
-@@ -170,6 +179,8 @@
+@@ -170,6 +180,8 @@
              }
          }
  
@@ -68,7 +69,7 @@
          if (token == 0xFF) {
              log_w("no token received");
              sdDeselectCard(pdrv);
-@@ -211,13 +222,14 @@
+@@ -211,13 +223,14 @@
      uint32_t start = millis();
      do {
          token = card->spi->transfer(0xFF);
@@ -85,7 +86,7 @@
      crc = card->spi->transfer16(0xFFFF);
      return (!card->supports_crc || crc == CRC16(buffer, length));
  }
-@@ -259,9 +271,8 @@
+@@ -259,9 +272,8 @@
          if (!sdCommand(pdrv, READ_BLOCK_SINGLE, (s_cards[pdrv]->type == CARD_SDHC) ? sector : sector << 9, NULL)) {
              bool success = sdReadBytes(pdrv, buffer, 512);
              sdDeselectCard(pdrv);
@@ -97,7 +98,7 @@
          } else {
              break;
          }
-@@ -280,7 +291,7 @@
+@@ -280,7 +292,7 @@
          if (!sdCommand(pdrv, READ_BLOCK_MULTIPLE, (s_cards[pdrv]->type == CARD_SDHC) ? sector : sector << 9, NULL)) {
              do {
                  if (!sdReadBytes(pdrv, buffer, 512)) {
@@ -106,7 +107,7 @@
                      break;
                  }
  
-@@ -316,9 +327,9 @@
+@@ -316,9 +328,9 @@
              char token = sdWriteBytes(pdrv, buffer, 0xFE);
              sdDeselectCard(pdrv);
  
@@ -118,7 +119,30 @@
                  return false;
              }
  
-@@ -465,7 +476,7 @@
+@@ -361,16 +373,21 @@
+                     f++;
+                     break;
+                 }
++                if (!pocketProgrammed(card->spi)) {
++                    sdDeselectCard(pdrv);
++                    return false;
++                }
+                 currentBuffer += 512;
+                 f = 0;
+             } while (--currentCount);
+ 
+-            if (!sdWait(pdrv, 500)) {
++            if (currentCount != 0 && !sdWait(pdrv, 500)) {
+                 break;
+             }
+ 
+             if (currentCount == 0) {
+                 sdStop(pdrv);
++                if (!pocketProgrammed(card->spi)) break;
+                 sdDeselectCard(pdrv);
+ 
+                 unsigned int resp;
+@@ -465,7 +482,7 @@
      explicit AcquireSPI(ardu_sdcard_t* card)
          : card(card)
      {
@@ -127,7 +151,7 @@
      }
      AcquireSPI(ardu_sdcard_t* card, int frequency)
          : card(card)
-@@ -488,8 +499,11 @@
+@@ -488,8 +505,11 @@
   * FATFS API
   * */
  
@@ -139,7 +163,7 @@
      char token;
      unsigned int resp;
      unsigned int start;
-@@ -616,6 +630,8 @@
+@@ -616,6 +636,8 @@
  
  DSTATUS ff_sd_status(uint8_t pdrv)
  {
@@ -148,7 +172,7 @@
      ardu_sdcard_t * card = s_cards[pdrv];
      AcquireSPI lock(card);
      
-@@ -627,8 +643,9 @@
+@@ -627,8 +649,9 @@
      return s_cards[pdrv]->status;
  }
  
@@ -159,7 +183,7 @@
      ardu_sdcard_t * card = s_cards[pdrv];
      if (card->status & STA_NOINIT) {
          return RES_NOTRDY;
-@@ -637,6 +654,10 @@
+@@ -637,6 +660,10 @@
  
      AcquireSPI lock(card);
  
@@ -170,7 +194,7 @@
      if (count > 1) {
          res = sdReadSectors(pdrv, (char*)buffer, sector, count) ? RES_OK : RES_ERROR;
      } else {
-@@ -645,8 +666,9 @@
+@@ -645,8 +672,9 @@
      return res;
  }
  
@@ -181,7 +205,7 @@
      ardu_sdcard_t * card = s_cards[pdrv];
      if (card->status & STA_NOINIT) {
          return RES_NOTRDY;
-@@ -659,6 +681,8 @@
+@@ -659,6 +687,8 @@
  
      AcquireSPI lock(card);
  
@@ -190,7 +214,7 @@
      if (count > 1) {
          res = sdWriteSectors(pdrv, (const char*)buffer, sector, count) ? RES_OK : RES_ERROR;
      } else {
-@@ -667,8 +691,9 @@
+@@ -667,8 +697,9 @@
      return res;
  }
  
@@ -201,7 +225,7 @@
      switch(cmd) {
      case CTRL_SYNC:
          {
-@@ -692,6 +717,19 @@
+@@ -692,6 +723,19 @@
      return RES_PARERR;
  }
  
@@ -221,7 +245,7 @@
  bool sd_read_raw(uint8_t pdrv, uint8_t* buffer, DWORD sector)
  {
      return ff_sd_read(pdrv, buffer, sector, 1) == ESP_OK;
-@@ -712,8 +750,7 @@
+@@ -712,8 +756,7 @@
      if (pdrv >= FF_VOLUMES || card == NULL) {
          return 1;
      }
@@ -231,7 +255,7 @@
      ff_diskio_register(pdrv, NULL);
      s_cards[pdrv] = NULL;
      esp_err_t err = ESP_OK;
-@@ -744,6 +781,7 @@
+@@ -744,6 +787,7 @@
      card->ssPin = cs;
  
      card->supports_crc = true;

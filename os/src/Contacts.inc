@@ -641,8 +641,7 @@ static void avatar(int x,int y,const char* title,bool selected){
  c.dot(x,y,10,selected?c.focus:c.plate);
  Color ink=c.accent;
  if(title){
-  char first[]={*title,0};
-  if(*first>='a'&&*first<='z')*first-=32;
+  char first[]={displaytext::initial(title),0};
   c.text(x,y,first,Nav,ink,16,1);
  }else{
   c.box(x-4,y-1,10,2,ink,1);c.box(x,y-5,2,10,ink,1);
@@ -830,15 +829,15 @@ static void editRows(State& s){
         s.id()==FullName&&s.account()?"Enter = Edit    B = Block":
         s.id()==AddPhone||s.id()==AddEmail?"Enter = Add    S = Save":"Enter = Edit    S = Save");
 }
-static void fieldLine(int y,const char* value,const char* prompt,bool active,int pos){
+static void fieldLine(int y,const char* value,const char* prompt,bool active,int pos,int reserve=0){
  auto& c=scene;
  c.box(9,y-13,222,27,active?c.accent:c.plate,8);
  if(active)c.box(10,y-12,220,25,c.plate,7);
- if(!*value)c.text(20,y,prompt,Nav,c.muted,203);
+ if(!*value)c.text(20,y,prompt,Nav,c.muted,203-reserve);
  else{
   Face f=face(Body);
-  auto tail=ui::fitSuffix(value,pos,f,197);
-  c.text(17,y,tail.first,f,c.fg,204);
+  auto tail=ui::fitSuffix(value,pos,f,197-reserve);
+  c.text(17,y,tail.first,f,c.fg,204-reserve);
   if(active)c.box(17+tail.pixels,y-7,1,15,c.accent);
  }
  if(!*value&&active)c.box(17,y-7,1,15,c.accent);

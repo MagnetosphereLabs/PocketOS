@@ -1,3 +1,4 @@
+#include "DisplayText.h"
 #include "MusicAudio.h"
 #include <algorithm>
 #include <cmath>
@@ -154,12 +155,21 @@ static void text(char* dst,size_t cap,const byte *p,size_t n,byte enc=3){
  }else if(enc==3&&n>=3&&be24(p)==0xefbbbf){p+=3;n-=3;}
  size_t used=0;
  for(size_t i=0;i+(wide?1:0)<n&&used+1<cap;){
-  unsigned c=wide?(little?le16(p+i):be16(p+i)):p[i];
-  i+=wide?2:1;
+  unsigned c;
+  if(enc==3){
+   const char* base=reinterpret_cast<const char*>(p);
+   const char* pos=base+i;
+   c=displaytext::decode(pos,base+n);i=pos-base;
+  }else if(wide){
+   c=little?le16(p+i):be16(p+i);i+=2;
+   if(c>=0xd800&&c<=0xdbff&&i+1<n){
+    unsigned low=little?le16(p+i):be16(p+i);
+    if(low>=0xdc00&&low<=0xdfff){c=0x10000+((c-0xd800)<<10)+(low-0xdc00);i+=2;}
+   }
+  }else c=p[i++];
   if(!c)break;
-  if(enc==3&&(c&0xc0)==0x80)continue;
-  if(c<=32){if(!used||dst[used-1]==' ')continue;c=' ';}
-  if(c>=127)c='?';
+  c=c<=32?' ':displaytext::ascii(c);
+  if(!c||(c==' '&&(!used||dst[used-1]==' ')))continue;
   dst[used++]=char(c);
  }
  while(used&&dst[used-1]==' ')used--;

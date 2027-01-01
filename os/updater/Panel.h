@@ -199,7 +199,7 @@ inline void render(const char* title,const char* detail,int percent=-1){
             icon(20);
             label(title,49,white);
             label(detail,71,muted);
-            label("then connect the USB-C cable",88,muted);
+            label("Connect USB-C if needed",88,muted);
         }else{
             icon();
             label(title,56,white);

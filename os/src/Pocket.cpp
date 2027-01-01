@@ -55,6 +55,7 @@
 #include "Bearing.h"
 #include "ClockText.h"
 #include "Instruments.h"
+#include "DisplayText.h"
 #include "Paint.h"
 #include "Screen.h"
 #include "Calendar.h"
@@ -623,6 +624,19 @@ void inputs(Edit e,const char*initial=""){push(Input);field=e;snprintf(edit,size
 constexpr int Escape=27,Enter=13,Tab=9;
 float ease(uint32_t,uint32_t);
 #include "Adaptive912.inc"
+static bool usbRecognized(){
+ return tud_inited()&&(tud_mounted()||tud_connected()||tud_suspended());
+}
+static void usbWaitHelp(bool detected){
+ auto& c=scene;
+ c.text(120,56,detected?"USB detected":"No USB response",Bold,c.fg,224,1);
+ c.text(120,76,detected?"Waiting for disk access":"Retrying automatically",Body,c.muted,224,1);
+ if(detected)c.text(120,99,"Eject on PC before finishing",Mini,c.accent,224,1);
+ else {
+  c.text(120,95,"To reconnect, unplug and press R",Mini,c.muted,224,1);
+  c.text(120,109,"Then plug USB-C back in",Mini,c.accent,224,1);
+ }
+}
 #include "PocketMusic.inc"
 #include "DriveUI.inc"
 #include "Remote.inc"
@@ -2330,7 +2344,7 @@ void iteration(){
    else if(access50::active()&&page.p!=Welcome&&!audio::alarming())access50::draw();
    else if(resetRequired&&page.p!=Clear&&page.p!=Welcome){
     auto& c=scene;c.begin(profile.theme,profile.accent,profile.face);
-    c.text(120,22,"PocketOS 1.0 Beta 1",Nav,c.accent,216,1);
+    c.text(120,22,"PocketOS 1.0 Beta 2",Nav,c.accent,216,1);
     c.text(120,48,"Factory reset required",Bold,c.fg,225,1);
     c.text(120,73,"Your Messages & Phone ID stays.",Mini,c.muted,222,1);
     c.text(120,87,"Other local data will be erased.",Mini,c.muted,222,1);

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include "USBStart.h"
 #include "USBDetach.inc"
 #if ARDUINO_USB_MSC_ON_BOOT || ARDUINO_USB_DFU_ON_BOOT || !ARDUINO_USB_CDC_ON_BOOT || !CFG_TUD_HID || !CFG_TUD_MSC
 #error "Review the Pocket USB profile before changing the exposed interfaces"
@@ -67,18 +68,35 @@ bool prepare(){
 }
 bool configured(){return blocks.load()&&tud_mounted();}
 bool waitHostSense(){return diskSense.load()!=0;}
-bool publish(uint32_t sectors){
+static usbstart::FirstAttach initial;
+bool enumerationStalled(bool used){
+ if(used)initial.stop();
+ else initial.resume();
+ return initial.stalled();
+}
+bool publish(uint32_t sectors,bool recovery){
  if(!tud_inited()||(sectors&&!blocks.load()&&!prepare()))return false;
- if(!tud_disconnect()){
+ if(recovery){
+  if(!initial.canRetry())return true;
+  if(initial.silent()){initial.release();return true;}
+ }else if(sectors&&blocks.load()&&initial.silent()){
+  initial.replug();
+  return true;
+ }
+ initial.cancel();
+ if(!usbstart::detach()){
   if(!sectors)blocks.store(0);
   return false;
  }
 
- vTaskDelay(pdMS_TO_TICKS(420));
- if(!resetDetachedUSB()){blocks.store(0);tud_connect();return false;}
+ vTaskDelay(pdMS_TO_TICKS(sectors&&blocks.load()?800:420));
+ if(!resetDetachedUSB()){blocks.store(0);usbstart::attach();return false;}
  diskSense.store(0);
  blocks.store(sectors);
- if(tud_connect())return true;
+ if(usbstart::attach(recovery)){
+  if(sectors&&!recovery)initial.start();
+  return true;
+ }
  blocks.store(0);
  vTaskDelay(pdMS_TO_TICKS(100));
  tud_connect();

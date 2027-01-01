@@ -6,12 +6,44 @@ static void meshRegion(){
  c.surface(8,49,224,60,12,mix(c.plate,c.accent,2),c.plate,mix(c.plate,c.accent,6));
  int drift=(v.slideAt?glide(v.slideAt):0)/2;
  c.text(120+drift,67,cap914::presetName(s->choice+1),Bold,c.fg,170,1);
- c.text(120+drift,90,cap914::presetFreq(s->choice+1),Nav,c.accent,180,1);
+ const char* label=cap914::presetFreq(s->choice+1);
+ char tuned[32];
+ if(customMesh(s->choice+1)){
+  unsigned k=meshTune(s->choice+1).khz;
+  snprintf(tuned,sizeof tuned,"%u.%03u MHz   Custom",k/1000,k%1000);label=tuned;
+ }
+ c.text(120+drift,90,label,Nav,c.accent,180,1);
  for(int d:{-1,1}){
   int x=120+d*99;
   c.line(x,79,x-d*5,74,c.accent);c.line(x,79,x-d*5,84,c.accent);
  }
- c.hint("Left/Right = Region   Enter = Use");
+ c.hint("Left/Right = Region   E = Edit   Enter = Use");
+}
+static void drawMeshEdit(){
+ auto& c=scene;auto& v=view();const auto& t=s->edit;
+ const char* names[]={"Frequency","Bandwidth","Spreading factor","Coding rate"};
+ const char* widths[]={"62.5 kHz","125 kHz","250 kHz","500 kHz"};
+ c.text(11,30,"MeshCore",Nav,c.fg,100);
+ contacts::fit(228,30,cap914::presetName(s->choice+1),Mini,c.muted,120,2);
+ for(int i=0;i<4;i++){
+  bool selected=i==s->setting;
+  int y=49+i*18;
+  if(selected)c.box(7,y-9,226,18,c.accent,7);
+  auto ink=selected?c.focus:c.fg;
+  c.text(15,y,names[i],Nav,ink,116);
+  char val[20];
+  if(!i)snprintf(val,sizeof val,"%.7s  MHz",v.input);
+  if(i==1)copy(val,sizeof val,widths[t.bw]);
+  if(i==2)snprintf(val,sizeof val,"SF%u",unsigned(t.sf));
+  if(i==3)snprintf(val,sizeof val,"4/%u",unsigned(t.cr));
+  c.text(224,y,val,Nav,selected?ink:c.accent,98,2);
+  if(selected&&!i){
+   const int x=224-width(val+v.pos,Nav);
+   if(v.changed)c.box(x,y-6,1,12,ink);
+   else c.box(224-width(val,Nav),y+6,width(v.input,Nav),1,ink);
+  }
+ }
+ c.hint(s->setting?"Left/Right = Set   R = Reset   Enter = Save":"Type 6 digits   R = Reset   Enter = Save");
 }
 static void meshList(){
  auto& c=scene;auto& v=view();auto& b=s->book;
@@ -19,7 +51,11 @@ static void meshList(){
  bool dm=b.mode==Direct;
  c.text(10+dx,33,core()?(dm?"MeshCore  /  Direct":"MeshCore"):(dm?"Meshtastic / Direct":"Meshtastic"),Nav,c.accent,134);
  if(dm)c.keys(230,33,core()?"A = Advertise":"A = Discover",c.fg,c.muted,90,2);
- else c.text(230,33,core()?cap914::presetName(b.preset):cap914::regionName(b.preset),Mini,c.muted,105,2);
+ else if(core()&&customMesh(b.preset)){
+  char label[20];unsigned k=meshTune(b.preset).khz;
+  snprintf(label,sizeof label,"%u.%03u MHz",k/1000,k%1000);
+  c.text(230,33,label,Mini,c.muted,105,2);
+ }else c.text(230,33,core()?cap914::presetName(b.preset):cap914::regionName(b.preset),Mini,c.muted,105,2);
  if(!total()){
   waves(120+dx,61,busy());
   center(89,core()?(s->tx?"Sending advert":"Exchange adverts"):busy()?"Discovering nodes":"Discover nodes",Nav,c.fg);

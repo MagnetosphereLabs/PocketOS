@@ -1,5 +1,5 @@
 namespace windows50 {
-static bool remotePause=false;
+static bool remotePause=false,labPause=false;
 static bool started=false,have=false,want=false,prior=false,paused=false,
             standby=false,bleDeferred=false,win=false,netDone=false,closing=false;
 static uint64_t attemptAt=0,checkAt=0,clockAt=0,waitingSince=0,phaseAt=0,windowAt=0,hardStop=0;
@@ -8,6 +8,10 @@ constexpr uint64_t second=1000000ULL,interval=60*second,hour=3600*second;
 struct Saved {
  char name[33],password[65];uint8_t ch,bssid[6];
 };
+static bool quietLab(bool enable){
+ if(enable&&(remotePause||win||closing||standby||prior||(want&&have&&!paused)))return false;
+ labPause=enable;return true;
+}
 static void need(bool enabled){
  if(!started||want==enabled)return;
  want=enabled;attemptAt=0;failed=0;
@@ -26,6 +30,9 @@ static bool joinKnown(){
  Saved a{};
  bool ok=secret50::get("wire",&a,sizeof a)&&a.name[0]&&!a.name[32]&&!a.password[64];
  if(ok){
+#if defined(ARDUINO_ARCH_ESP32)
+  if(page.p==SignalLab)signalLab::beforeJoin();
+#endif
   station04::hint(a.ch,a.bssid);
   ok=station04::connect(a.name,a.password);
   if(ok){snprintf(ssid,sizeof ssid,"%s",a.name);joining=radios::silentRejoin=true;joinStart=now;}
@@ -87,7 +94,7 @@ static bool quiesce(){
  return net50::idle();
 }
 static void tick(){
- if(remotePause||!vault50::usable()||!baseReady||page.p==Welcome||bootAudioPending||!storage::ready())return;
+ if(remotePause||labPause||!vault50::usable()||!baseReady||page.p==Welcome||bootAudioPending||!storage::ready())return;
  const uint64_t t=esp_timer_get_time();
  if(!started){
   if(!hosts915::begin())return;

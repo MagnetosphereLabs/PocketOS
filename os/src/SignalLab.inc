@@ -1,3 +1,4 @@
+namespace windows50 {static bool quietLab(bool);}
 namespace signalLab {
 #include "SignalLink.inc"
 enum Mode:uint8_t {Signal,Spectrum,Change,Room,Surface,Stability,Packets,BluetoothAir,Modes};
@@ -33,6 +34,14 @@ struct Analysis{
  int8_t referenceRSSI[30]{},common=0;
  int learned=0;
 };
+struct Nearby{
+ uint32_t since=0,seen=0,attempt=0,measured=0;
+ uint16_t rates[14]{};
+ airMeter::Counts summary{};
+ int8_t peaks[14]{},samples[120]{};
+ uint8_t first=0,last=0,ch=0,original=0,n=0;
+ bool active=false,sweep=false,busy=false;
+};
 struct Session{
  Mode mode=Signal;
  int index[Modes]={1,1,1,0,2,1,1,1},cursor=0,row=0,direction=1;
@@ -43,6 +52,10 @@ struct Session{
  uint32_t rowTime=0;int8_t previousRow=0;
  uint32_t frame=0,transition=0,readAt=0,sampleAt=0,scanAt=0,seenAt=0,retry=0,heldAt=0;
 
+ Nearby local{};
+ uint32_t fresh=0;
+ uint8_t channel=0,best=0;
+ bool temporary=false,quiet=false,prepare=false,allow[2]{},roomMenu=false,heldLocal=false;
  link94::Reading ap{};
  link94::Capture capture;
  link94::Echo echo;
@@ -87,7 +100,7 @@ bool survey(){
  return m==room::Walk||m==room::Pivot||m==room::QuickWalk||m==room::Traverse||room::needCSI(*map);
 }
 bool running(){return live&&!live->suspended&&!live->hold&&!live->setup&&
- (live->mode!=Stability||live->testing);}
+ (live->mode!=Stability||live->testing||!linked);}
 bool awake(){
  if(map)return room::keepAwake(*map);
 
@@ -107,8 +120,79 @@ static void stopAir(){
  if(live->mode<Packets||!live->view.air.listening)return;
  airMeter::stop();live->view.air.listening=false;
 }
+static bool localView(){
+ auto& s=*live;
+ if(s.hold)return s.heldLocal;
+ if(s.mode==BluetoothAir||linked||s.ap.identity||s.nearby[0])return false;
+ return !map||(!s.roomMenu&&map->page==room::RoomHome&&!map->pending&&
+               !map->fitted&&!map->modified&&!map->areas.dialog);
+}
+static bool canTune(){
+ return wifiOn&&!linked&&!scanning&&!joining&&!radios::pending();
+}
+static void stopNearby(){
+ auto& s=*live;auto& m=s.local;
+ if(!m.active)return;
+ s.capture.stop();
+ airMeter::stop();m.active=false;
+ if(s.mode==Packets)s.view.air.listening=false;
+ if(m.original&&canTune()&&airMeter::channel()!=m.original)airMeter::tune(m.original);
+}
+static void beforeJoin(){
+ if(!live||live->suspended)return;
+ stopNearby();stopAir();
+ live->capture.stop();live->echo.stop();
+ live->best=0;
+}
+static void releasePower(){
+ auto& s=*live;
+ const bool bt=s.mode==BluetoothAir;
+ if(s.temporary){
+  if(bt){
+   if(!keyhost::pairing()&&!keyhost::bleConnected()&&!radios::pairReq.active)
+    radios::setBle(false);
+  }else if(!linked&&!joining&&!scanning&&!radios::joinReq.active&&!radios::find.active){
+   radios::wifi.clear();
+   if(wifiOn&&(station04::stop()||!station04::started()))wifiOn=false;
+  }
+  s.temporary=false;
+ }
+ if(s.quiet){
+  if(bt){
+   windows50::quietLab(false);
+   if(!wifiOn){radios::wifi.add();radios::pump();}
+  }else radios::setBle(true);
+  s.quiet=false;
+ }
+ s.prepare=false;
+}
+static void power(bool request=false){
+ auto& s=*live;
+ const bool bt=s.mode==BluetoothAir;
+ if(request)s.allow[bt]=true;
+ if(s.prepare&&!request)return;
+ if(radios::pending()||joining||scanning)return;
+ const bool enabled=bt?keyhost::bleOn():wifiOn;
+ if(!enabled&&!s.allow[bt])return;
+ s.prepare=true;
+
+ if(!s.quiet&&bt&&wifiOn&&!linked&&!comm50::busy()&&!voice50::active()&&
+    !wall::explicitRequest&&net50::idle()&&!net50::pending()&&windows50::quietLab(true)){
+  if(station04::stop()||!station04::started()){wifiOn=false;s.quiet=true;}
+  else windows50::quietLab(false);
+ }else if(!s.quiet&&!bt&&keyhost::bleOn()&&!keyhost::pairing()&&!keyhost::bleConnected()&&
+          !keyhost::active()&&!keyhost::consentPending()){
+  s.quiet=keyhost::setBLE(false);
+ }
+ if(enabled)return;
+ s.temporary=true;
+ auto& task=bt?radios::ble:radios::wifi;
+ task.add();
+ if(s.quiet)task.since=task.next=millis()+radios::mouseGap;
+ radios::pump();
+}
 static void stop(){
- stopAir();
+ stopNearby();stopAir();
  live->capture.stop();live->echo.stop();endScan();
  if(map){map->window.cut(now);map->route.samples.cut(now);}
 }
@@ -119,7 +203,7 @@ void park(){
 }
 void leave(){
  if(!live)return;
- stop();
+ stop();releasePower();
  if(map){
   room::interrupt(*map);
   if(depth&&history[depth-1].p==SignalLab){
@@ -156,6 +240,10 @@ static void resetAnalysis(){
 static void select(Mode next,int direction){
  auto& s=*live;
  stop();
+ if((next==BluetoothAir)!=(s.mode==BluetoothAir)){
+  releasePower();s.allow[s.mode==BluetoothAir]=false;
+ }
+ s.local={};s.roomMenu=false;
  if(map)room::interrupt(*map);
  if(next!=Signal&&s.mode==Signal&&radios::networks.get()&&!sessions::kept(Networks)){
   found=0;radios::networks.reset();
@@ -204,7 +292,7 @@ static void addTrace(int db,uint32_t t){
 static void requestScan(){
  auto& s=*live;
  if(!wifiOn||joining||scanning||radios::pending()||s.discovering)return;
- s.discovering=true;s.scanAt=now;scan();
+ s.discovering=true;s.scanAt=now;radios::find.add();radios::pump();
 }
 static void handleScan(){
  auto& s=*live;
@@ -230,7 +318,7 @@ static void observe(){
  s.started=true;s.readAt=now;
  auto ap=link94::read();
  if(s.ap.identity!=ap.identity||s.ap.gateway!=ap.gateway){
-  s.echo.stop();
+  stopNearby();s.local={};s.best=0;s.echo.stop();
   if(!s.nearby[0])resetAnalysis();
   if(s.mode==Stability&&s.ap.identity)s.testing=false;
  }
@@ -239,9 +327,9 @@ static void observe(){
 static bool recent(uint32_t t){
  return rx&&rx->dsp.frames&&int32_t(t-rx->accepted)<360;
 }
-static void capture(){
+static void capture(bool ambient){
  auto& s=*live;auto& a=*rx;auto& d=a.dsp;
- if(!s.ap.identity||scanning||joining||!wifiOn||(map&&!linked)){
+ if((ambient?(!s.local.active||s.local.sweep||!canTune()):(!s.ap.identity||(map&&!linked)))||scanning||joining||!wifiOn){
 
   if(map&&s.capture.attached){resetAnalysis();s.started=false;return;}
   s.capture.stop();s.echo.stop();return;
@@ -249,11 +337,13 @@ static void capture(){
  if(map&&map->last&&now-map->last>300){map->window.cut(now);map->route.samples.cut(now);}
  if(!s.capture.attached){
   if(s.failed&&now-s.retry<2500)return;
-  s.retry=now;s.failed=!s.capture.start(a.inbox,s.ap);
+  auto ref=s.ap;
+  if(ambient)ref.channel=s.local.ch;
+  s.retry=now;s.failed=!s.capture.start(a.inbox,ref);
   if(s.failed)return;
   a.start=now;
  }
- if(s.assist)s.echo.step(now,s.ap.gateway,false);else s.echo.stop();
+ if(!ambient&&s.assist)s.echo.step(now,s.ap.gateway,false);else s.echo.stop();
 
  link94::Packet p;
  for(int j=0;j<8&&a.inbox.pop(p);++j){
@@ -268,15 +358,15 @@ static void capture(){
   if(p.format!=a.format)continue;
   if(d.push(p.ms,p.iq,p.invalid,((p.format-1)&3)!=0)){
    a.accepted=p.ms;
-   if(map)room::feed98(*map,p.ms,s.ap.identity,p.format,d.latestBands(),
+   if(map&&!ambient)room::feed98(*map,p.ms,s.ap.identity,p.format,d.latestBands(),
                        p.dbm<0&&p.dbm>-128?p.dbm:s.ap.db,sensors::snapshot());
   }
  }
  d.tick(now);
- if(a.format&&now-a.start>4000&&(!a.accepted||int32_t(now-a.accepted)>3500)){
+ if((a.format||ambient)&&now-a.start>4000&&(!a.accepted||int32_t(now-a.accepted)>3500)){
   resetAnalysis();return;
  }
- if(!map&&a.learned<d.progress&&s.ap.db>-128){
+ if(!ambient&&!map&&a.learned<d.progress&&s.ap.db>-128){
   auto r=a.referenceRSSI;r[a.learned++]=s.ap.db;
   std::sort(r,r+a.learned);a.common=r[a.learned/2];
  }
@@ -294,7 +384,7 @@ static void changeColumn(bool valid){
  h.gap[47]=!valid;
  if(!valid){b.common[47]=b.peak[47]=b.row[47]=b.kind[47]=0;return;}
  const int range=live->option[Change]?12:6;
- const int broad=rx->common&&live->ap.db>-128?(live->ap.db-rx->common)*8:0;
+ const int broad=rx->common&&live->ap.identity&&live->ap.db>-128?(live->ap.db-rx->common)*8:0;
  int values[26],peak=0,bin=0;
  for(int i=0;i<26;i++){
   int k=i*2,v=d.tone[k+1]-d.reference[k+1];
@@ -329,13 +419,87 @@ static void advance(){
  s.sampleAt=elapsed==1&&s.sampleAt?s.sampleAt+period:now;
  for(int j=n;j>0;--j){
   bool present=j==1&&recent(now)&&a.accepted!=a.hist;
-  if(s.mode==Change)changeColumn(present&&a.dsp.progress>0);
+  if(s.mode==Change)changeColumn(present&&a.dsp.progress>0&&(s.ap.identity||a.dsp.valid));
   else surfaceRow(present);
  }
  a.hist=a.accepted;
 }
-static bool radioOn(){return live->mode==Packets?wifiOn:keyhost::bleOn();}
-static bool waiting(){return live->mode==Packets?(scanning||joining||radios::wifi.active):radios::ble.active;}
+static bool radioOn(){return live->mode==BluetoothAir?keyhost::bleOn():wifiOn;}
+static bool waiting(){
+ if(live->mode==BluetoothAir)return radios::ble.active||joining||scanning||
+    keyhost::pairing()||keyhost::bleConnected()||keyhost::consentPending();
+ return scanning||joining||radios::wifi.active;
+}
+static int channelRow(){
+ switch(live->mode){
+ case Signal:case Surface:case Packets:return 3;
+ default:return 0;
+ }
+}
+static void scale(airMeter::Counts& v,uint32_t dt){
+ for(auto& n:v.mix)n=uint32_t((uint64_t(n)*1000+dt/2)/dt);
+ v.bytes=uint32_t((uint64_t(v.bytes)*1000+dt/2)/dt);
+}
+static void measureNearby(){
+ auto& s=*live;auto& m=s.local;
+ if(!canTune()){
+  stopNearby();
+  if(!wifiOn)m={};
+  return;
+ }
+ if(!m.active){
+  if(m.busy&&now-m.attempt<2000)return;
+  const bool peak=s.mode==Packets&&s.view.air.peak;
+  resetAnalysis();
+  if(peak)s.view.air.peak=true;
+  m={};m.attempt=now;m.original=airMeter::channel();
+  if(!m.original||!airMeter::start(airMeter::Wifi)){m.busy=true;return;}
+  m.active=true;m.ch=m.original;m.since=now;
+  memset(m.peaks,-128,sizeof m.peaks);
+  if(airMeter::range(m.first,m.last)){
+   if(s.channel&&(s.channel<m.first||s.channel>m.last))s.channel=0;
+   auto preferred=s.channel;
+   if(!preferred&&s.best>=m.first&&s.best<=m.last&&now-s.fresh<20000)preferred=s.best;
+   auto first=preferred?preferred:m.first;
+   if(airMeter::tune(first)){m.ch=first;m.sweep=!preferred;}
+  }
+  return;
+ }
+ if(m.ch!=airMeter::channel()){stopNearby();return;}
+ const uint32_t dt=now-m.since;
+ if(dt<(m.sweep?210u:s.mode==Packets?1000u:500u))return;
+ auto v=airMeter::take();
+ scale(v,dt);m.since=now;
+ if(m.sweep){
+  const int i=m.ch-1;
+  m.rates[i]=std::min(65535u,v.total());m.peaks[i]=v.high;
+  uint8_t best=m.first;
+  for(unsigned c=m.first+1;c<=m.ch;++c)
+   if(m.rates[c-1]>m.rates[best-1]||
+     (m.rates[c-1]==m.rates[best-1]&&m.peaks[c-1]>m.peaks[best-1]))best=c;
+  bool done=m.ch==m.last;
+  uint8_t next=done?best:m.ch+1;
+  if(airMeter::tune(next))m.ch=next;
+  else{m.ch=airMeter::channel();done=true;}
+  if(done&&m.ch==best&&m.rates[best-1]){s.best=best;s.fresh=now;}
+  m.sweep=!done;m.measured=now;
+  return;
+ }
+ if(v.levels)m.seen=now;
+ else if(!s.channel&&now-(m.seen?m.seen:m.measured)>4000){
+  s.best=0;stopNearby();return;
+ }
+ m.summary=v;
+ if(s.mode==Packets){
+  auto& h=s.view.air;
+  h.channel=m.ch;h.last=v;h.listening=true;
+  add(h.rates,h.count,windows[s.index[Packets]],std::min(65535u,v.total()));
+ }else{
+  const int capacity=s.mode==Signal||s.mode==Stability?2*windows[s.index[s.mode]]:60;
+  for(unsigned j=1;j<std::min(120u,dt/500);++j)add(m.samples,m.n,capacity,-128);
+  add(m.samples,m.n,capacity,v.mean());
+ }
+}
 static void measure(){
  auto& s=*live;auto& h=s.view.air;
  const bool wifi=s.mode==Packets;
@@ -355,8 +519,7 @@ static void measure(){
  if(dt<1000)return;
  s.sampleAt=now;auto v=airMeter::take();
  if(wifi&&h.channel!=airMeter::channel()){clearPlot();return;}
- for(auto& n:v.mix)n=uint32_t((uint64_t(n)*1000+dt/2)/dt);
- v.bytes=uint32_t((uint64_t(v.bytes)*1000+dt/2)/dt);
+ scale(v,dt);
  h.last=v;add(h.rates,h.count,windows[s.index[s.mode]],std::min(65535u,v.total()));
 }
 bool tick(bool visible){
@@ -364,7 +527,7 @@ bool tick(bool visible){
  auto& s=*live;
  if(!visible){
   if(!s.suspended){
-   stop();if(map)room::interrupt(*map);
+   stop();releasePower();if(map)room::interrupt(*map);
    if(rx)resetAnalysis();
    s.hold=false;s.cursor=0;s.testing=false;s.suspended=true;
   }
@@ -373,19 +536,26 @@ bool tick(bool visible){
  if(s.suspended){s.suspended=false;s.started=false;animate();}
  if(s.mode==Signal)handleScan();
  if(!s.hold&&!s.setup){
-  if(s.mode>=Packets)measure();else observe();
+  power();
+  if(s.mode<Packets)observe();
+  const bool ambient=localView();
+  if(ambient)measureNearby();
+  else{
+   if(s.local.active){stopNearby();s.local={};resetAnalysis();}
+   if(s.mode>=Packets)measure();
+  }
   if(rx){
 
-   capture();
+   capture(ambient);
    if(map){
     auto before=map->page;
     room::tick(*map,sensors::snapshot(),now,s.ap.identity?s.ap.db:-128,rx->dsp);
     if(before!=map->page)animate();
    }else advance();
-  }else if(s.mode==Signal){
+  }else if(!ambient&&s.mode==Signal){
    if(!s.nearby[0]&&(!s.sampleAt||now-s.sampleAt>=uint32_t(tracePeriod())))
     addTrace(s.ap.identity?s.ap.db:-128,now);
-  }else if(s.testing&&s.ap.identity){
+  }else if(!ambient&&s.testing&&s.ap.identity){
    auto& h=s.view.stability;
    int v=s.echo.step(now,s.ap.gateway,true);
    if(v!=-1)add(h.ms,h.count,windows[s.index[Stability]]*2,v<0?65534:v);
@@ -398,13 +568,13 @@ bool tick(bool visible){
 }
 static void setHold(bool hold){
  auto& s=*live;
- s.hold=hold;s.cursor=0;
+ s.heldLocal=hold&&localView();s.hold=hold;s.cursor=0;
  if(hold){
   stop();s.heldAt=now;
   if(s.mode==Spectrum)s.cursor=51-std::min(51,int(s.view.spectrum.cursor));
  }else{
   if(rx)rx->dsp.gap();
-  if(s.mode==Stability&&s.view.stability.count){
+  if(!localView()&&s.mode==Stability&&s.view.stability.count){
    auto& h=s.view.stability;add(h.ms,h.count,windows[s.index[Stability]]*2,65534);
   }
  }
@@ -420,6 +590,10 @@ bool back(){
  if(!live)return false;
  auto& s=*live;
  if(s.setup){options(false);return true;}
+ if(map&&s.roomMenu&&!linked&&!s.ap.identity&&map->page==room::RoomHome&&
+    !map->pending&&!map->fitted&&!map->modified&&!map->areas.dialog){
+  s.roomMenu=false;resetAnalysis();animate(-1);return true;
+ }
  if(map){auto prev=map->page;bool used=room::key(*map,27,now,rx->dsp);
   if(map->page!=prev)animate(-1);
   return used;
@@ -429,6 +603,13 @@ bool back(){
 }
 static void adjust(int row,int delta){
  auto& s=*live;Mode m=s.mode;
+ if(localView()&&row==channelRow()){
+  uint8_t first,last;
+  if(!wifiOn||!airMeter::range(first,last))return;
+  int i=s.channel?s.channel-first+1:0,n=last-first+2;
+  i=(i+delta+n)%n;s.channel=i?first+i-1:0;s.hold=false;
+  s.best=0;s.local={};resetAnalysis();animate(delta);return;
+ }
  if(row==0){
   if(m>=Packets)s.view.air.peak=!s.view.air.peak;
   else if(m==Signal){
@@ -452,7 +633,7 @@ static void adjust(int row,int delta){
  }else if(row==1){
   int count=m==Surface?5:3;
   s.index[m]=(s.index[m]+count+delta)%count;
-  if(m==Change||m>=Stability||m==Signal){clearPlot();s.hold=false;}
+  if(m==Change||m>=Stability||m==Signal){if(localView())stopNearby();clearPlot();s.hold=false;}
  }else if(row==2){
   s.option[m]=!s.option[m];
   if(m==Change){clearPlot();s.hold=false;}
@@ -472,16 +653,23 @@ void key(int k){
  if(s.setup){
   if(k==9){options(false);return;}
   if(enter){
+   if(localView()&&s.row==channelRow()){options(false);return;}
    if((s.row==3&&s.mode!=Surface&&s.mode!=Room)||
       (!s.row&&s.mode==Stability))adjust(s.row,1);
    else if(!s.row&&s.mode==Signal&&!s.discovering&&!found){adjust(0,1);return;}
    options(false);return;
   }
   if(dy){s.previousRow=s.row;s.row=(s.row+4+dy)%4;s.rowTime=now;}
-  if(dx&&((s.row!=3||s.mode==Surface||s.mode==Room)))adjust(s.row,dx);
+  if(dx&&(s.row!=3||s.mode==Surface||s.mode==Room||(localView()&&s.row==channelRow())))adjust(s.row,dx);
   return;
  }
- if(map){
+ if(enter&&!s.hold&&!radioOn()&&(!map||localView())){
+  if(!waiting())power(true);
+  return;
+ }
+ if(map&&localView()){
+  if(enter||k==9){stop();resetAnalysis();s.roomMenu=true;animate();return;}
+ }else if(map){
   auto last=map->page;
   if(room::key(*map,k,now,rx->dsp)){
    if(map->page!=last)animate(dx?dx:1);
@@ -493,12 +681,16 @@ void key(int k){
  if(dx){changeMode(Mode((s.mode+dx+Modes)%Modes),dx);return;}
  if(k==9){options(true);return;}
  if(s.mode>=Packets){
-  if(k==8){clearPlot();s.hold=false;animate(-1);return;}
-  if(enter&&!s.hold&&!radioOn()){
-   if(!waiting()){if(s.mode==Packets)radios::setWifi(true);else radios::setBle(true);}
-   return;
-  }
+  if(k==8){stopNearby();s.best=0;clearPlot();s.hold=false;animate(-1);return;}
   if(enter&&!s.hold&&!s.view.air.count)return;
+ }
+ if(localView()&&s.mode<Packets){
+  if(k==8){stop();s.best=0;s.local={};resetAnalysis();s.hold=false;animate(-1);return;}
+  if(map)return;
+  if(!rx){
+   if(enter){if(s.hold||s.local.n)setHold(!s.hold);return;}
+   if(dy&&s.hold){s.cursor=std::clamp(s.cursor-dy,0,std::max(0,s.local.n-1));return;}
+  }
  }
  if(k==8&&rx){stop();resetAnalysis();s.hold=false;animate(-1);return;}
  if(enter){

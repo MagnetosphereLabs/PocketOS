@@ -31,9 +31,10 @@ bool usbroom::fits(uint64_t encryptedBytes){
 }
 
 namespace pmusic::usb {
-bool publish(uint32_t sectors);
+bool publish(uint32_t sectors,bool recovery=false);
 bool configured();
 bool waitHostSense();
+bool enumerationStalled(bool used);
 bool allowDriveGrowth(FIL&,uint32_t endOffset);
 namespace {
 using Byte=uint8_t;
@@ -1079,6 +1080,16 @@ void service(){
 
   if((inbox->dirty||inbox->changed||inbox->unflushed)&&Word(now-lastAccess.load())>=650&&
      !inbox->sync())fail(inbox->fault?inbox->fault:"USB sync failed");
+
+  if(online&&available()&&enumerationStalled(hostSeen.load()||received()!=0)){
+   int idle=Free;
+   if(!request.status.compare_exchange_strong(idle,Switching))return;
+   if(!requested&&!retryQueued&&available()&&!hostSeen&&!waitHostSense()&&
+      !inbox->dirty&&!inbox->changed&&!inbox->unflushed&&!configured()){
+    if(!publish(inbox->sectors,true))fail("USB reconnect failed");
+   }
+   request.status=Free;
+  }
   return;
  }
  if(!requested){

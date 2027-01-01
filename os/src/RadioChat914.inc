@@ -28,7 +28,13 @@ struct Book {
  struct Secret {uint8_t key[32],len;bool aead;} channel[Topics];
 };
 enum Panel:uint8_t {Pick,Region,People,Name,Thread,Forget,Leave,Fault,Join,Publish,
- SetRadioTime,Settings,Modem,Slot,ChannelName,ChannelKey,ChannelType,IdentityCard,UseChannel,OwnCard};
+ SetRadioTime,Settings,Modem,Slot,ChannelName,ChannelKey,ChannelType,IdentityCard,UseChannel,OwnCard,MeshEdit};
+struct MeshSettings {
+ uint32_t version=1;
+ cap914::MeshTune radio[cap914::MeshPresets]{};
+};
+static_assert(sizeof(MeshSettings)==180,"MeshCore tuning layout");
+constexpr char MeshFile[]="radio925-tuning";
 struct Mesh {
  mesh914::Channel group[Topics];
  mesh914::Contacts contacts;
@@ -36,7 +42,7 @@ struct Mesh {
  uint32_t deadline=0;
  unsigned queued=0;
  bool inFlight=false,advert=false,publicOK=false,ackFlight=false;
- uint8_t ackRetries=0;
+ uint8_t ackRetries=0,ackHolds=0;
 };
 struct TLink {
  struct Directory {
@@ -52,7 +58,9 @@ struct Session {
  Book book{};
  Mesh *mesh=nullptr;
  TLink *link=nullptr;
- ~Session(){delete link;delete mesh;}
+ MeshSettings* tuning=nullptr;
+ cap914::MeshTune edit{};
+ ~Session(){delete link;delete mesh;delete tuning;}
  Panel panel=Pick;
  bool powered=false,paused=false,tasticMode=false,fullWarned=false,clockTextPending=false;
  uint8_t selected=0,setting=0,pendingModem=0;
@@ -78,6 +86,22 @@ static const char* peerName(int row){
  return core()?s->mesh->contacts.name(row):s->link->dir.node[row].name;
 }
 static uint8_t band(){return s->book.preset;}
+static bool customMesh(uint8_t id){
+ return id&&id<=cap914::MeshPresets&&s->tuning&&s->tuning->radio[id-1].khz;
+}
+static cap914::MeshTune meshTune(uint8_t id){
+ return customMesh(id)?s->tuning->radio[id-1]:cap914::meshPreset(id);
+}
+static bool readMeshSettings(){
+ if(!vault50::exists(MeshFile))return true;
+ s->tuning=new(std::nothrow) MeshSettings;
+ if(!s->tuning||!vault50::readFile(MeshFile,s->tuning,sizeof(MeshSettings))||s->tuning->version!=1)return false;
+ for(uint8_t i=1;i<=cap914::MeshPresets;i++){
+  const auto& t=s->tuning->radio[i-1];
+  if(t.khz?!cap914::validMesh(i,t):bool(t.sf||t.bw||t.cr||t.reserved))return false;
+ }
+ return true;
+}
 bool listening(){return s&&s->powered;}
 static bool visible=false,waiting=false;
 bool active(){return visible;}
@@ -162,7 +186,8 @@ static bool bindMesh();
 static bool bindTastic();
 static uint16_t tunedSlot();
 static bool powerOn(){
- return core()?cap914::beginMesh(band()):cap914::beginTastic(band(),s->book.modem,tunedSlot());
+ if(!core())return cap914::beginTastic(band(),s->book.modem,tunedSlot());
+ return customMesh(band())?cap914::beginMesh(band(),meshTune(band())):cap914::beginMesh(band());
 }
 static bool start(){
  if(s->powered)return true;
@@ -285,7 +310,7 @@ void close(){
 }
 bool text(){
  return s&&root->ui&&(s->panel==Name||s->panel==Join||s->panel==Thread||
-   s->panel==ChannelName||s->panel==ChannelKey||s->panel==SetRadioTime);
+   s->panel==ChannelName||s->panel==ChannelKey||s->panel==SetRadioTime||(s->panel==MeshEdit&&!s->setting));
 }
 
 static void choose(bool retry=false){
@@ -298,6 +323,7 @@ static void choose(bool retry=false){
  if(!s){native04::pressure(sizeof(Session)+4096);toast("Radio memory busy");return;}
  s->tasticMode=v.option==1;
  if(!loadBook()){fault("Radio data unavailable");return;}
+ if(core()&&!readMeshSettings()){fault("Check MeshCore settings");return;}
  if(!band()){
   auto hint=core()?cap914::meshHint():cap914::regionHint();
   s->choice=hint?hint-1:0;
@@ -323,12 +349,12 @@ static void receipt(unsigned i,uint32_t id,bool delivered){
 static void fullWarning(){
  if(!s->fullWarned){s->fullWarned=true;toast("List full. Del frees a contact");}
 }
-#include "MeshChat914.inc"
-#include "TasticChat.inc"
 static bool busy(){
  return s->tx||(s->mesh&&(s->mesh->contacts.replyPending()||(s->powered&&cap914::txStatus()==0)))||
         (s->link&&(s->link->radio.hasPending()||s->link->inFlight));
 }
+#include "MeshChat914.inc"
+#include "TasticChat.inc"
 static void post(){
  if(core())postMesh();else postTastic();
 }
@@ -403,6 +429,7 @@ bool back(){
  case Fault:picker(!core());return true;
  case People:if(busy()){route(Leave);return true;}picker(!core());return true;
  case Publish:s->panel=Thread;dirty=true;return true;
+ case MeshEdit:route(Region);return true;
  case Region:
   if(!band()){picker(!core());return true;}
   if(!core()){radioSettings();return true;}break;
@@ -442,6 +469,7 @@ void key(int k){
   }else if((k>='0'&&k<='9')||k==8||k==DELKEY||k==LEFT||k==RIGHT)typeKey(v,k,12);
   break;
  case Region:
+  if(core()&&(k=='e'||k=='E')){editMesh(false);break;}
   if(step){
    int count=core()?cap914::presetCount():cap914::regionCount();
    s->choice=(s->choice+step+count)%count;v.slideAt=now;
@@ -449,12 +477,14 @@ void key(int k){
   if(enter){
    if(!core()){setRegion(s->choice+1);break;}
    if(busy()){toast("Finish sending first");return;}
+   if(customMesh(band())||customMesh(s->choice+1)){applyMesh(s->choice+1,meshTune(s->choice+1));break;}
    auto previous=b.preset;b.preset=s->choice+1;
    if(!saveBook()){b.preset=previous;return;}
    if(previous!=band()){stop();if(s->mesh)s->mesh->publicOK=false;}
    if(start())route(People);
   }
   break;
+ case MeshEdit:meshEditorKey(k,enter);break;
  case People:
   if(k==9||k==LEFT||k==RIGHT){cycleMode();return;}
   if((k=='n'||k=='N')&&b.mode==Channels){
@@ -627,6 +657,7 @@ void draw(){
   c.hint("Enter = Save   Del = Correct");break;
  }
  case Region:if(core())meshRegion();else tasticView();break;
+ case MeshEdit:drawMeshEdit();break;
  case People:meshList();break;
  case IdentityCard:case OwnCard:identityView();break;
  case Join:

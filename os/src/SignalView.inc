@@ -35,7 +35,7 @@ static void configuration(Scene& c){
   name[2]="Midline";set(2,s.option[m]?"On":"Off");
   if(!s.row)hint=m==Packets?"Includes nearby networks":"Strong >= -60    Weak < -80 dBm";
  }else if(m==Signal){
-  set(0,s.discovering?"Scanning...":s.nearby[0]?s.nearby:"Connected");
+  set(0,s.discovering?"Scanning...":s.nearby[0]?s.nearby:localView()?"Nearby":"Connected");
   if(!s.row)hint=s.discovering?"Checking nearby networks":found?"Left / Right   Pick network":"Right   Find nearby networks";
  }else if(m==Stability){
   name[0]="Router test";set(0,s.testing?"Stop":"Start");
@@ -59,6 +59,13 @@ static void configuration(Scene& c){
  if(((m==Change||m==Spectrum)&&s.row==0)||(m==Surface&&s.row==3))
   hint=s.assist?"Local router supplies packets":"Use existing traffic only";
  if(s.row==3&&m!=Surface)hint=rx?"Enter   Learn a new baseline":"Enter   Clear this chart";
+ if(localView()){
+  const int row=channelRow();
+  name[row]="Channel";
+  if(s.channel)snprintf(field[row],36,"%d",s.channel);else set(row,"Auto");
+  if(m==Stability){name[2]="Envelope";set(2,s.option[m]?"On":"Off");}
+  if(s.row==row)hint="Left / Right   Select channel";
+ }
  unsigned rem=profile.full&&now-s.rowTime<135?135-(now-s.rowTime):0;
  int y0=28+21*s.row+(s.previousRow-s.row)*21*int(rem*rem)/18225;
  c.surface(6,y0,228,20,6,mix(c.bg,ink,3),mix(c.bg,ink,1),mix(c.bg,ink,6));
@@ -68,6 +75,97 @@ static void configuration(Scene& c){
   c.text(227,y,field[i],Nav,i==s.row?ink:c.fg,107,2);
  }
  c.text(120,125,hint,Mini,c.muted,232,1);
+}
+static void localViewDraw(Scene& c){
+ auto& s=*live;auto& m=s.local;
+ const Color ink=tint(c);
+ char a[40],b[42];
+ const bool ready=s.hold||(!waiting()&&m.active);
+ if(!ready){
+  header(c,titles[s.mode],"Nearby",ink);
+  const bool off=!wifiOn&&!waiting();
+  waitView(c,off?"Wi-Fi is off":m.busy?"Radio busy":"Waiting for Wi-Fi",
+    off?"Enter   Enable for Signal Lab":m.busy?"Retrying automatically":"Keeping your connection safe",!off);
+  footer(c,"Nearby",map?"Tab   Room menu":"Tab   Options",ink);return;
+ }
+ snprintf(a,sizeof a,"Ch %d",m.ch);
+ header(c,titles[s.mode],s.hold?"Hold":a,ink);
+ if(m.sweep){
+  int step=222/(m.last-m.first+1),top=1;
+  for(int i=m.first;i<m.ch;i++)top=std::max(top,int(m.rates[i-1]));
+  c.text(10,38,"Nearby activity",Nav,c.fg,143);
+  c.text(230,38,"frames / s",Mini,c.muted,80,2);
+  for(int i=m.first;i<=m.last;i++){
+   int x=9+step*(i-m.first),height=2+38*m.rates[i-1]/top;
+   c.box(x+1,91-height,step-3,height,i==m.ch?warm:m.rates[i-1]?ink:edge,1);
+   snprintf(a,sizeof a,"%d",i);
+   c.text(x+step/2,103,a,Mini,i==m.ch?warm:c.muted,step,1);
+  }
+  footer(c,"Checking channels",map?"Tab   Room menu":"Tab   Options",ink);return;
+ }
+ const bool stability=s.mode==Stability;
+ const bool csi=rx&&s.mode!=Room;
+ sigplot::Trace h{};
+ h.count=m.n;h.phase=profile.full&&!s.hold?now/4:0;
+ h.envelope=(!rx&&s.option[s.mode])||map;
+ int count=0,lo=127,hi=-128,sum=0,jump=0,pairs=0;
+ for(int i=0;i<m.n;i++){
+  int db=h.dbm[i]=m.samples[i];
+  if(db==-128)continue;
+  if(i&&h.dbm[i-1]!=-128){jump+=abs(db-h.dbm[i-1]);++pairs;}
+  ++count;sum+=db;hi=std::max(hi,db);lo=std::min(lo,db);
+ }
+ if(!count){
+  waitView(c,"Listening for signals",s.channel?"Try Auto in Options":"Measuring channel activity",true);
+  footer(c,"Nearby",map?"Tab   Room menu":"Tab   Options",ink);return;
+ }
+ h.median=sum/count;
+ h.floor=std::clamp(int(h.median)-15,-127,-30);
+ if(hi-lo<28)h.floor=std::clamp(int(h.floor),hi-28,lo-1);
+ const int k=h.count-1-std::min(s.cursor,int(h.count)-1);
+ h.cursor=s.hold?k:255;
+ sigplot::draw(c,h);
+ c.box(166,34,1,76,edge);
+ if(stability){
+  c.text(175,40,"Spread",Mini,c.muted,56);
+  snprintf(a,sizeof a,"%d dB",hi-lo);
+  c.text(175,57,a,Nav,c.fg,56);
+  c.text(175,79,"Gaps",Mini,c.muted,56);
+  snprintf(a,sizeof a,"%d",m.n-count);
+  c.text(175,96,a,Nav,ink,56);
+ }else{
+  if(h.dbm[k]==-128)strcpy(a,"--");else snprintf(a,sizeof a,"%d",h.dbm[k]);
+  c.text(200,43,a,width(a,Hero)<=62?Hero:Bold,ink,64,1);
+  c.text(200,62,"dBm",Mini,c.muted,60,1);
+  for(int i=0;i<2;i++){
+   int y=80+i*19;
+   snprintf(a,sizeof a,"%d",i?lo:hi);
+   c.text(174,y,i?"Lo":"Hi",Mini,c.muted,18);c.text(232,y,a,Nav,c.fg,42,2);
+  }
+ }
+ snprintf(a,sizeof a,"-%.1fs",.5*(h.count-1));
+ c.text(8,105,a,Mini,c.muted,62);
+ if(s.hold)snprintf(a,sizeof a,"-%.1fs",s.cursor*.5);
+ else if(!m.summary.levels)snprintf(a,sizeof a,"%us ago",unsigned(now-m.seen)/1000);
+ else snprintf(a,sizeof a,"%u frames/s",unsigned(m.summary.total()));
+ c.text(158,105,a,Mini,c.muted,98,2);
+ if(s.hold){footer(c,"Up / Down   Inspect","Enter   Live",ink);return;}
+ if(csi){
+  if(s.failed)strcpy(b,"CSI unavailable");
+  else if(!rx->dsp.serial)strcpy(b,"Waiting for CSI");
+  else snprintf(b,sizeof b,"CSI   %d / 25 slots",rx->dsp.slots);
+  footer(c,"Signal strength",b,ink);
+ }else if(map){
+  snprintf(a,sizeof a,"Spread   %d dB",hi-lo);
+  footer(c,a,"Enter   Room menu",ink);
+ }else if(stability){
+  if(pairs)snprintf(a,sizeof a,"Mean change   %.1f dB",double(jump)/pairs);
+  else strcpy(a,"Signal variation");
+  footer(c,a,"Tab   Options",ink);
+ }else{
+  snprintf(a,sizeof a,"Mean   %d dBm",int(h.median));
+  footer(c,a,"Tab   Options",ink);
+ }
 }
 static void traceView(Scene& c){
  auto& s=*live;auto& h=s.view.trace;
@@ -221,9 +319,16 @@ static void stabilityView(Scene& c){
 static void view(Scene& c){
  auto& s=*live;
  if(s.setup){configuration(c);return;}
+ if(localView()){
+  const bool showFrames=s.mode==Packets&&(s.hold||(!waiting()&&s.local.active&&!s.local.sweep&&s.view.air.count));
+  const bool showCsi=rx&&!map&&rx->dsp.frames&&
+    (s.hold||(s.local.active&&!s.local.sweep&&recent(now)&&
+      (s.mode!=Change||(rx->dsp.valid&&rx->dsp.progress))));
+  if(!showFrames&&!showCsi){localViewDraw(c);return;}
+ }
  if(s.mode>=Packets){airView(c);return;}
  if(map){room::view(*map,c,now);return;}
- if(rx&&(!s.ap.identity||!rx->dsp.frames||s.failed)){
+ if(rx&&!localView()&&(!s.ap.identity||!rx->dsp.frames||s.failed)){
   bool wifi=s.ap.identity;
   header(c,titles[s.mode],wifi?"CSI":"Offline",tint(c));
   waitView(c,!wifi?"Connect to Wi-Fi":s.failed?"CSI unavailable":"Listening for CSI",
@@ -242,7 +347,10 @@ static void view(Scene& c){
  }
 
  const char* hint=nullptr;char msg[54];
- if(s.hold)hint=s.mode==Surface?"Up / Down   Rotate     Enter   Live":"Up / Down   Inspect    Enter   Live";
+ if(!s.hold&&localView()&&rx){
+  snprintf(msg,sizeof msg,"Ch %d    Passive CSI    %d / 25 slots",s.local.ch,rx->dsp.slots);
+  if(now%5000<2350)hint=msg;
+ }else if(s.hold)hint=s.mode==Surface?"Up / Down   Rotate     Enter   Live":"Up / Down   Inspect    Enter   Live";
  else if(rx&&s.mode!=Surface){
   auto& d=rx->dsp;
   if(s.echo.failed)strcpy(msg,"No router assist  /  Passive CSI");

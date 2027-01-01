@@ -12,7 +12,7 @@ struct ViewState {
  int requestedNames=-1, jump=0;
  uint32_t digitAt=0;
  char input[33]{},note[60]{},target[65]{};
- bool connected=false,requested=false,alpha=false,adding=false,waiting=false,hadTransfer=false,retryVisible=false;
+ bool connected=false,requested=false,alpha=false,adding=false,waiting=false,hadTransfer=false,retryVisible=false,usbDetected=false;
  uint8_t meter=0,drawnStep=0;
 };
 static native04::Block<ViewState> block(native04::Music);
@@ -172,7 +172,8 @@ void tick(){
    if(exclusive()){
     lastKey=now;
     const bool ready=d.usb==2&&library::canRetry();
-    if(ready!=s.retryVisible){s.retryVisible=ready;dirty=true;}
+    const bool detected=ready&&!d.hostReady&&!d.received&&usbRecognized();
+    if(ready!=s.retryVisible||detected!=s.usbDetected){s.retryVisible=ready;s.usbDetected=detected;dirty=true;}
     if(d.usb||d.loading)s.hadTransfer=true;
     if(step!=d.step||oldRx!=d.receiving||oldHost!=d.hostReady||was!=d.usb||prog!=d.progress||s.lastByte!=d.received||s.lastFile!=unsigned(d.added+d.skipped)){
      s.changedAt=now;s.lastByte=d.received;s.lastFile=d.added+d.skipped;dirty=true;
@@ -482,9 +483,11 @@ static void player(int x){
   int shift=titleShift(excess,now-s.entered);
   const char* first=t.title;
   while(*first&&shift){
-   char ch[]={*first,0};int w=width(ch,font);
+   const char* end=first;
+   char ch[]={displaytext::next(end),0};
+   const int w=width(ch,font);
    if(w>shift)break;
-   shift-=w;++first;
+   shift-=w;first=end;
   }
   shift=std::min(shift,9);
   c.text(x+73-shift,34,first,font,c.fg,156+shift);
@@ -534,6 +537,9 @@ static void transfer(){
  c.box(100,12,40,25,c.accent,4);c.box(102,14,36,21,c.bg,2);
  c.box(111,39,18,2,c.accent,1);bars(115,24,c.accent,false);
  const bool waiting=d.usb==2&&!d.hostReady,copying=d.usb==2&&d.receiving;
+ if(waiting&&!copying&&!d.received&&s.retryVisible&&library::canRetry()){
+  usbWaitHelp(s.usbDetected);hint("E = Finish    R = Reconnect");return;
+ }
  fit(120,56,copying?"Receiving music":waiting?"Waiting for computer":d.usb==2?"Connected to PC":"Preparing drive",Bold,c.fg,224,1);
  fit(120,77,copying?"Keep USB connected":waiting?"Connect a USB data cable":"Copy audio to POCKETMUSIC",Body,c.muted,220,1);
  if(d.received>=1000000000)snprintf(text,sizeof text,"%u.%02u GB received",unsigned(d.received/1000000000),unsigned(d.received/10000000%100));

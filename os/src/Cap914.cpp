@@ -369,7 +369,7 @@ bool setupAir(uint32_t hz,uint8_t sf,uint8_t bandwidth,uint8_t cr,bool tastic,bo
   air->preambleMs=((maxPkt.preamble_len_in_symb+13u)*sym*1000u+bw-1)/bw+8;
   air->payloadMs=sx126x_get_lora_time_on_air_in_ms(&maxPkt,&slow)+8;
 
-  air->slotMs=(45000u*sym/bw+76)/10;
+  if(tastic)air->slotMs=(45000u*sym/bw+76)/10;
 
   const uint8_t peak=sf==11?25:sf==10?24:sf==9&&bw!=500000?23:sf==7&&bw==500000?21:22;
 
@@ -404,6 +404,28 @@ bool setupAir(uint32_t hz,uint8_t sf,uint8_t bandwidth,uint8_t cr,bool tastic,bo
 }
 }
 uint8_t presetCount(){return sizeof(profiles)/sizeof(*profiles);}
+static_assert(sizeof(profiles)/sizeof(*profiles)==MeshPresets,"Check saved MeshCore presets");
+static constexpr uint8_t meshCodes[]={SX126X_LORA_BW_062,SX126X_LORA_BW_125,SX126X_LORA_BW_250,SX126X_LORA_BW_500};
+MeshTune meshPreset(uint8_t preset){
+  if(!preset||preset>presetCount())return {};
+  const auto& p=profiles[preset-1];
+  for(uint8_t i=0;i<4;i++)if(meshCodes[i]==p.bw)return {p.khz,p.sf,i,p.cr,0};
+  return {};
+}
+bool meshRange(uint8_t preset,uint8_t bw,uint32_t& first,uint32_t& last){
+  if(!preset||preset>presetCount()||bw>=4)return false;
+  const auto center=profiles[preset-1].khz;
+  const uint32_t low=center<900000?869400:center>=920000?920000:center>=915000?915000:902000;
+  const uint32_t high=center<900000?869650:923000;
+  const uint32_t edge=(MeshWidths[bw]+1999u)/2000u;
+  first=low+edge;last=high-edge;
+  return first<=last;
+}
+bool validMesh(uint8_t preset,const MeshTune& tune){
+  uint32_t first,last;
+  return meshRange(preset,tune.bw,first,last)&&tune.khz>=first&&tune.khz<=last&&
+         tune.sf>=5&&tune.sf<=12&&tune.cr>=5&&tune.cr<=8&&!tune.reserved;
+}
 uint8_t meshPathWidth(uint8_t p){return p&&p<=presetCount()?profiles[p-1].path:1;}
 const char* presetName(uint8_t p){return p&&p<=presetCount()?profiles[p-1].name:"";}
 const char* presetFreq(uint8_t p){return p&&p<=presetCount()?profiles[p-1].freq:"";}
@@ -456,6 +478,11 @@ bool beginMesh(uint8_t preset){
   const Profile& p=profiles[preset-1];
   const bool duty10=p.khz<900000||preset==21;
   return openAir(p.khz*1000u,p.sf,p.bw,p.cr,false,duty10,12);
+}
+bool beginMesh(uint8_t preset,const MeshTune& tune){
+  if(!validMesh(preset,tune))return false;
+  const bool duty10=profiles[preset-1].khz<900000||preset==21;
+  return openAir(tune.khz*1000u,tune.sf,meshCodes[tune.bw],tune.cr,false,duty10,12);
 }
 int txStatus(){return !air?-1:air->tx?0:air->result?1:-1;}
 bool healthy(){return air!=nullptr;}

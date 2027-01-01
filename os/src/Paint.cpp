@@ -1,3 +1,4 @@
+#include "DisplayText.h"
 #include "Paint.h"
 #include "MusicLibrary.h"
 #ifndef ARDUINO_ARCH_ESP32
@@ -46,30 +47,41 @@ void textBounds(const Op& op,int& first,int& stop){
 }
 #include "BootMark.inc"
 static const Glyph& glyph(Face f,unsigned char c){return faces[f].g[(c>=32&&c<127?c:63)-32];}
-int width(const char*t,Face f){int w=0;for(;*t;t++)w+=glyph(f,*t).adv;return w;}
+int width(const char*t,Face f){
+ int w=0;
+ while(*t)if(char c=displaytext::next(t))w+=glyph(f,c).adv;
+ return w;
+}
 TextTail fitSuffix(const char* text,int caret,Face face,int room){
  const char* from=text+caret;
  int pixels=0;
  while(from>text){
-  int next=pixels+glyph(face,from[-1]).adv;
+  const char* start=from-1;
+  while(start>text&&from-start<4&&displaytext::continuation(*start))--start;
+  const char* p=start;
+  char c=displaytext::ascii(displaytext::decode(p,from));
+  if(p!=from){start=from-1;c='?';}
+  int next=pixels+(c?glyph(face,c).adv:0);
   if(next>room)break;
-  --from;pixels=next;
+  from=start;pixels=next;
  }
  return {from,pixels};
 }
 int fitPrefix(const char* text,Face face,int room,int reserve){
  int used=0,shorter=0;
- for(int i=0;;++i){
-  if(!text[i])return i;
-  used+=glyph(face,text[i]).adv;
+ const char* p=text;
+ while(*p){
+  if(char c=displaytext::next(p))used+=glyph(face,c).adv;
   if(used>room)return shorter;
-  if(used<=room-reserve)shorter=i+1;
+  if(used<=room-reserve)shorter=p-text;
  }
+ return p-text;
 }
 const char* ellipsize(char* out,int capacity,const char* text,Face face,int room){
  int n=fitPrefix(text,face,room,3*glyph(face,'.').adv);
  if(!text[n]||capacity<4)return text;
  n=min(n,capacity-4);
+ while(n>0&&displaytext::continuation(text[n]))--n;
  if(text!=out)memmove(out,text,n);
  memcpy(out+n,"...",4);
  return out;
@@ -163,9 +175,8 @@ void Scene::text(int x,int mid,const char*t,Face f,Color c,int room,int align){
  if(round&&f==Body)f=Round;if(round&&f==Bold)f=RoundBold;
  int w=0,start=used;
  while(*t&&used<988){
-  uint8_t ch=*t++;
-  if(ch>=128&&(ch&192)==128)continue;
-  if(ch>=127||ch<32)ch='?';
+  char ch=displaytext::next(t);
+  if(!ch)continue;
   if(w+glyph(f,ch).adv>room)break;
   w+=glyph(f,ch).adv;words[used++]=ch;
  }

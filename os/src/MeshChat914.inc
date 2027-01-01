@@ -36,6 +36,111 @@ static bool bindMesh(){
  }
  return true;
 }
+static void editMesh(bool reset){
+ uint8_t id=s->choice+1;
+ s->edit=reset?cap914::meshPreset(id):meshTune(id);
+ s->setting=0;route(MeshEdit);
+ auto& v=view();unsigned k=s->edit.khz;
+ snprintf(v.input,sizeof v.input,"%u.%03u",k/1000,k%1000);
+ v.pos=strlen(v.input);
+}
+static uint32_t enteredKHz(const char* digits){
+ const unsigned n=strlen(digits);
+ if(n<3||n>7||n==4||(n>3&&digits[3]!='.'))return 0;
+ uint32_t result=0;
+ for(unsigned i=0;i<7;i++){
+  if(i==3)continue;
+  char c=i<n?digits[i]:'0';
+  if(c<'0'||c>'9')return 0;
+  result=result*10+unsigned(c-'0');
+ }
+ return result;
+}
+static void applyMesh(uint8_t id,cap914::MeshTune tune){
+ if(busy()){toast("Finish sending first");return;}
+ if(!cap914::validMesh(id,tune)){toast("Check radio settings");return;}
+ const auto original=meshTune(id),preset=cap914::meshPreset(id);
+ const auto previous=band();
+ const bool changed=memcmp(&original,&tune,sizeof tune)!=0;
+ const bool custom=memcmp(&preset,&tune,sizeof tune)!=0;
+ if(!changed&&previous==id&&s->powered){route(People);return;}
+ if(changed&&!s->tuning){
+  s->tuning=new(std::nothrow) MeshSettings;
+  if(!s->tuning){toast("Radio memory busy");return;}
+ }
+ if(!s->mesh&&!bindMesh())return;
+ stop();
+ auto restore=[previous](){
+  s->book.preset=previous;
+  cap914::end();
+  if(previous){
+   if(!powerOn()){fault("Check the LoRa module");return;}
+   s->powered=true;
+  }
+ };
+ if(!(custom?cap914::beginMesh(id,tune):cap914::beginMesh(id))){
+  toast("Could not tune radio");restore();return;
+ }
+ cap914::MeshTune prior{};
+ if(changed){
+  auto& slot=s->tuning->radio[id-1];
+  prior=slot;slot=custom?tune:cap914::MeshTune{};
+  if(!vault50::writeFile(MeshFile,s->tuning,sizeof *s->tuning)){
+   slot=prior;toast("Cannot save tuning");restore();return;
+  }
+ }
+ s->book.preset=id;
+ if(previous!=id&&!saveBook()){
+  if(changed){
+   s->tuning->radio[id-1]=prior;
+   if(!vault50::writeFile(MeshFile,s->tuning,sizeof *s->tuning)){
+    s->book.preset=previous;cap914::end();fault("Check MeshCore settings");return;
+   }
+  }
+  restore();return;
+ }
+ s->powered=true;s->mesh->publicOK=false;route(People);
+}
+static void meshEditorKey(int k,bool enter){
+ auto& v=view();auto& t=s->edit;
+ uint8_t id=s->choice+1;
+ if(k=='r'||k=='R'){editMesh(true);return;}
+ if(k==DOWN&&!s->setting&&v.changed&&v.pos==3&&!v.input[3])k='.';
+ if(k==UP||k==DOWN||k==9){
+  s->setting=(s->setting+(k==UP?3:1))%4;return;
+ }
+ uint32_t lo=0,hi=0;
+ if(enter){
+  uint32_t khz=enteredKHz(v.input);
+  if(!cap914::meshRange(id,t.bw,lo,hi)){s->setting=1;toast("Check bandwidth");return;}
+  if(khz<lo||khz>hi){
+   s->setting=0;v.changed=false;
+   char range[38];
+   snprintf(range,sizeof range,"%u.%03u to %u.%03u MHz",unsigned(lo/1000),unsigned(lo%1000),unsigned(hi/1000),unsigned(hi%1000));
+   toast(range);return;
+  }
+  t.khz=khz;applyMesh(id,t);return;
+ }
+ if(!s->setting){
+  if(k==LEFT||k==RIGHT||k==HOMEKEY||k==ENDKEY)v.changed=true;
+  else if(k>='0'&&k<='9'){
+   if(!v.changed){v.input[0]=0;v.pos=0;}
+   else if(v.pos==3&&!v.input[3])typeKey(v,'.',7);
+  }else if(k=='.'){
+   if(strchr(v.input,'.'))return;
+  }else if(k!=8&&k!=DELKEY)return;
+  typeKey(v,k,7);return;
+ }
+ if(k!=LEFT&&k!=RIGHT)return;
+ int d=k==LEFT?-1:1;
+ if(s->setting==1){
+  for(int n=0;n<4;n++){
+   t.bw=(t.bw+d+4)%4;
+   if(cap914::meshRange(id,t.bw,lo,hi))break;
+  }
+ }else if(s->setting==2)t.sf=5+(t.sf-5+d+8)%8;
+ else t.cr=5+(t.cr-5+d+4)%4;
+}
 static void cycleMode(){
  auto& b=s->book;
  b.mode=b.mode==Direct?Channels:Direct;
@@ -128,7 +233,7 @@ static void advertise(){
  auto& m=*s->mesh;
  unsigned bytes=m.contacts.advertise(m.packet);
  if(!bytes||bytes>sizeof m.packet){toast("Cannot start advert");return;}
- m.queued=bytes;m.deadline=now+cap914::holdMs()+45000;m.advert=true;s->tx=UINT32_MAX;
+ m.queued=bytes;m.deadline=now+cap914::holdMs()+45000;m.ackHolds=0;m.advert=true;s->tx=UINT32_MAX;
  dirty=true;
 }
 static void postMesh(){
@@ -150,7 +255,7 @@ static void postMesh(){
   return;
  }
  if(group&&!s->selected)m.publicOK=true;
- s->tx=i+1;m.queued=bytes;m.deadline=now+cap914::holdMs()+45000;
+ s->tx=i+1;m.queued=bytes;m.deadline=now+cap914::holdMs()+45000;m.ackHolds=0;
  memset(v.input,0,sizeof v.input);v.pos=v.scroll=0;v.changed=false;focus(true);
 }
 static void finishMesh(bool success){
@@ -250,9 +355,14 @@ static void tickMesh(){
  bool ready=!m.inFlight&&cap914::ready();
  unsigned bytes=m.contacts.prepareReceipt(packet,now,ready);
  if(ready&&bytes&&bytes<=sizeof packet){
-  if(sendFrame(packet,bytes))m.ackFlight=true;
+  if(sendFrame(packet,bytes)){
+   m.ackFlight=true;
+   if(m.queued&&customMesh(band())&&m.ackHolds<3){m.deadline+=cap914::holdMs();++m.ackHolds;}
+  }
  }
  else if(ready&&m.queued&&sendFrame(m.packet,m.queued)){
-  m.deadline=now+cap914::packetMs(m.queued)+5000;m.queued=0;m.inFlight=true;dirty=true;
+  const uint32_t duration=cap914::packetMs(m.queued);
+  const uint32_t margin=customMesh(band())?std::max<uint32_t>(5000,duration/2+225):5000;
+  m.deadline=now+duration+margin;m.queued=0;m.inFlight=true;dirty=true;
  }
 }

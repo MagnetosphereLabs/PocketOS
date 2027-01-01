@@ -62,6 +62,7 @@ template<int N> struct Fragment {
 };
 struct View {
  Screen screen,previous;
+ bool showInvite,peekInvite;
  uint32_t peer,media,at,touched,firstRead,download,joining,logID;
  int row,scroll,pos,wrap,option,seconds;
  uint8_t n;
@@ -445,9 +446,21 @@ void recordLog(uint32_t peer,uint32_t id,uint32_t at,uint32_t local,uint32_t dur
  b.log[0]={peer,id,at?at:utc(),local,duration,uint8_t(type),uint8_t(unread)};
  changed();
 }
+static bool inviteVisible(const View& v){
+ return (v.showInvite||v.peekInvite)&&now-v.touched<(v.showInvite?15000u:1200u);
+}
+static void hideInvite(View& v){
+ if(!v.showInvite&&!v.peekInvite)return;
+ v.showInvite=v.peekInvite=false;
+ scene.forgetPrivate();
+ dirty=true;
+}
+static void checkInvite(View& v,bool hidden){
+ if(hidden||!inviteVisible(v))hideInvite(v);
+}
 void screen(Screen to,int row=0){
  auto& v=view();
- if(v.screen==Invite)memset(v.input,0,sizeof v.input);
+ if(v.screen==Invite){hideInvite(v);memset(v.input,0,sizeof v.input);}
  if(v.screen==Username)memset(v.invite,0,sizeof v.invite);
  v.previous=v.screen;v.screen=to;v.row=row;v.scroll=v.wrap=v.option=v.pos=0;v.at=now;
  v.busy=v.mic=false;v.status[0]=0;v.input[0]=0;dirty=true;
@@ -510,6 +523,7 @@ void close(){
   auto& trail=root->trail[depth-1];
   trail={page.p,v.screen,v.peer,v.row,v.scroll,v.wrap,v.pos,v.mailList};
  }
+ if(v.screen==Invite)hideInvite(v);
  if(v.screen==Invite||v.screen==Username)memset(v.invite,0,sizeof v.invite);
  if(voice50::mode()==V::Record||voice50::mode()==V::Play||v.screen==SoundPick)voice50::stop();
  if(v.screen==Review||v.screen==Record)voice50::remove(v.media);
@@ -682,6 +696,7 @@ void sent(const net50::Event& e){
 
 void stageCall(){
  if(root->ui&&!view().busy){
+  if(view().screen==Invite)hideInvite(view());
   root->ui=false;root->parkedCall=true;root->view.park();
  }
  discardPosts();
@@ -1245,6 +1260,7 @@ void typeKey(View& v,int k,unsigned cap){
  else if(k>=32&&k<127){
   if(unsigned(len)>=cap){toast("Field full");return;}
   memmove(v.input+i+1,v.input+i,len-i+1);v.input[i]=char(k);v.pos++;
+  if(v.screen==Invite&&!v.showInvite)v.peekInvite=true;
  }else return;
  v.changed=true;v.touched=now;
 }
@@ -1252,6 +1268,7 @@ bool setupKey(View& v,int k){
  if(v.busy)return true;
  v.status[0]=0;
  if(k!=13){typeKey(v,k,v.screen==Invite?net50::InviteMax:20);return true;}
+ if(v.screen==Invite)hideInvite(v);
  contacts::trim(v.input);v.pos=strlen(v.input);
  if(!*v.input){toast(v.screen==Invite?"Enter invite code":"Enter username");return true;}
  if(v.screen==Invite&&!net50::self()){
@@ -1406,13 +1423,15 @@ static int threadLine(const char*& src,char* out){
  int len=0,word=0,x=0,wordWidth=0;
  const char* split=nullptr;
  while(*src&&len<54&&*src!='\n'&&*src!='\r'){
-  unsigned char c=*src;
-  const char ch[2]={c=='\t'?' ':char(c>=32&&c<127?c:'?'),0};
+  const char* next=src;
+  char c=displaytext::next(next);
+  if(!c){src=next;continue;}
+  const char ch[2]={*src=='\t'?' ':c,0};
   int w=width(ch,Nav);
   if(x+w>170)break;
-  if(ch[0]==' '){word=len;split=src;wordWidth=x;}
+  if(ch[0]==' '){word=len;split=next;wordWidth=x;}
   x+=w;out[len++]=ch[0];
-  ++src;while((uint8_t(*src)&0xc0)==0x80)++src;
+  src=next;
  }
  if(*src=='\r'||*src=='\n'){
   if(*src++=='\r'&&*src=='\n')++src;
@@ -1662,6 +1681,16 @@ void key(int k){
  if(air914::active()){air914::key(k);return;}
  if(!root||!root->ui)return;
  auto& v=view();bool enter=k==13;
+ if(v.screen==Invite){
+  checkInvite(v,v.peekInvite||blank||root->locked);
+  if(k==9&&M5Cardputer.Keyboard.keysState().shift){
+   if(!v.busy&&!blank&&!root->locked){
+    if(v.showInvite)hideInvite(v);
+    else{v.showInvite=true;v.touched=now;dirty=true;}
+   }
+   return;
+  }
+ }
  if(server915::key(v,k))return;
  int step=k==LEFT||k==UP?-1:k==RIGHT||k==DOWN?1:0;
  auto p=person(v.peer);
@@ -1734,6 +1763,7 @@ void key(int k){
 }
 #include "ServerSwitch915.inc"
 void tick(bool locked,bool busyFrame=false,bool deferChime=false){
+ if(root&&root->ui&&view().screen==Invite)checkInvite(view(),locked||blank||root->call.stage);
  if(hostBusy()){tickHost915();return;}
  if(air914::active())air914::tick(!root->ui||root->call.stage||messageTrip.pending);
  if(!vault50::key()||!storage::ready())return;
@@ -1917,7 +1947,7 @@ static void stamp(int x,int y,const char* title,const char* sub,const char* when
   s.text(x+39,y,"Add by username",Nav,body);
   return;
  }
- char letter[]={char((*title>='a'&&*title<='z')?*title-32:*title),0};
+ char letter[]={displaytext::initial(title),0};
  s.text(cx,y,letter,Bold,s.accent,18,1);
  const int badgeWidth=count>1?28:count?17:0;
  int text=(*when?122:185)-badgeWidth;
@@ -2021,8 +2051,17 @@ static void writeView(View& v){
   s.dot(212,36,3,invite?s.accent:s.plate);s.dot(223,36,3,invite?s.plate:s.accent);
  }
  char mask[net50::InviteMax+1];
- if(invite){auto n=std::min(sizeof mask-1,strlen(v.input));memset(mask,'*',n);mask[n]=0;}
- contacts::fieldLine(69,invite?mask:v.input,invite?"Invite code":"Username",true,v.pos);
+ const bool visible=invite&&!v.busy&&!blank&&!root->locked&&inviteVisible(v);
+ const bool shown=visible&&v.showInvite;
+ if(visible)s.privateFrame=true;
+ if(invite&&!shown){
+  const auto n=std::min(sizeof mask-1,strlen(v.input));
+  memset(mask,'*',n);mask[n]=0;
+  if(visible&&v.pos>0&&size_t(v.pos)<=n)mask[v.pos-1]=v.input[v.pos-1];
+ }
+ const bool hint=invite&&!v.busy;
+ contacts::fieldLine(69,invite&&!shown?mask:v.input,invite?"Invite code":"Username",true,v.pos,hint?103:0);
+ if(hint)s.keys(221,69,shown?"Shift+Tab = Hide":"Shift+Tab = Show",s.accent,s.muted,99,2);
  if(v.busy){
   const char* label=renew?"Reconnecting":v.screen==FindUser?"Finding contact":v.screen==ChangeName?"Saving name":"Joining PocketOS";
   int x=(240-ui::width(label,Nav)-19)/2;

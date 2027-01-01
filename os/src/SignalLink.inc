@@ -10,6 +10,7 @@ struct Inbox{
  Packet slots[8];
  uint8_t mac[6],channel,head,count,selected;
  uint32_t last;
+ bool acquire;
  bool pop(Packet&);
 };
 struct Reading{
@@ -26,6 +27,10 @@ static void receive(void*,wifi_csi_info_t* c){
  const uint8_t kind=1+c->rx_ctrl.secondary_channel+4*c->rx_ctrl.cwb;
  portENTER_CRITICAL(&mux);
  auto q=owner;
+ if(q&&q->acquire&&c->rx_ctrl.channel==q->channel){
+
+  memcpy(q->mac,c->mac,6);q->acquire=false;
+ }
  if(q&&(!q->selected||q->selected==kind)&&q->count<8&&c->rx_ctrl.channel==q->channel&&!memcmp(c->mac,q->mac,6)&&t-q->last>=6){
   auto& p=q->slots[(q->head+q->count)&7];
   p.ms=q->last=t;
@@ -74,6 +79,8 @@ struct Capture{
  bool restore=false;
  bool start(Inbox& q,const Reading& r){
   q.channel=r.channel;memcpy(q.mac,r.mac,6);
+  q.acquire=!r.identity;
+  if(q.acquire)q.selected=0;
   q.last=0;q.head=q.count=0;
   wifi_csi_config_t config{};
   config.lltf_en=true;
@@ -92,6 +99,7 @@ struct Capture{
  void stop(){
   if(!attached)return;
   portENTER_CRITICAL(&mux);
+  if(owner)memset(owner->mac,0,sizeof owner->mac);
   owner=nullptr;
   portEXIT_CRITICAL(&mux);
   esp_wifi_set_csi(false);

@@ -8,11 +8,13 @@ static void airView(Scene& c){
   const bool enable=off&&!busy;
   waitView(c,enable?(wifi?"Wi-Fi is off":"Bluetooth is off"):
     busy?"Waiting for radio":s.failed?"Radio busy":"Listening",
-    enable?"Enter   Turn on":s.failed?"Retrying automatically":
+    enable?"Enter   Enable for Signal Lab":s.failed?"Retrying automatically":
     wifi?"All frames on this channel":"Nearby advertisement reports",!enable);
   footer(c,wifi?"7    Wi-Fi":"8    Bluetooth LE","Tab   Options",ink);return;
  }
- if(wifi)snprintf(a,sizeof a,"Ch %d",h.channel);else strcpy(a,"Passive");
+ if(wifi)snprintf(a,sizeof a,"Ch %d",h.channel);
+ else if(h.last.levels)snprintf(a,sizeof a,"%d dBm",h.last.mean());
+ else strcpy(a,"Passive");
  header(c,titles[s.mode],s.hold?"Hold":a,ink);
  const int n=h.count,cap=windows[s.index[s.mode]],k=n-1-s.cursor;
  int top=1;
@@ -47,5 +49,10 @@ static void airView(Scene& c){
   }
  }
  snprintf(a,sizeof a,"%d s   %s",cap,wifi?"Wi-Fi":"BLE");
+ if(!s.hold&&h.last.levels){
+  snprintf(a,sizeof a,"%d/%d dBm",h.last.low,h.last.high);
+  if(width(a,Mini)>216-width("Enter   Hold   Tab   Options",Mini))
+   snprintf(a,sizeof a,"%d dB span",int(h.last.high-h.last.low));
+ }
  footer(c,a,s.hold?"Tab   Options":"Enter   Hold   Tab   Options",ink);
 }

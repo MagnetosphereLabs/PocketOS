@@ -10,6 +10,7 @@
 #include <mbedtls/sha256.h>
 #include <mbedtls/platform_util.h>
 #include "Panel.h"
+#include "USBStart.h"
 
 extern "C" void __real_app_main();
 extern "C" void __wrap_app_main(){
@@ -19,6 +20,7 @@ extern "C" void __wrap_app_main(){
 #include "CardBackup.h"
 
 namespace loader {
+static usbstart::FirstAttach initial;
 constexpr char Role[]="PocketOS.Cardputer-ADV/UPDATER4";
 constexpr char MainTag[]="PocketOS.Cardputer-ADV/";
 constexpr char Ask[]="POCKET-UPDATE/5 KEY?\n";
@@ -284,6 +286,7 @@ void step(){
     if(phase==Idle)return;
     if(phase==Restart){if(now-last>650)esp_restart();return;}
     if(phase!=Upload && canReturn && (panel::back() || now-start>=300000)){
+        initial.stop();
         startMain(false);return;
     }
     if(phase==Error){
@@ -298,6 +301,19 @@ void step(){
         fail("Transfer paused");return;
     }
     int n=Serial.available();
+    if(phase!=Offer||have||n||Serial)initial.stop();
+    else{
+        initial.resume();
+        if(initial.stalled()&&!Serial&&!Serial.available()&&!tud_mounted()&&initial.canRetry()){
+            if(initial.silent())initial.release();
+            else if(usbstart::detach()){
+                initial.cancel();
+                delay(800);
+                if(!usbstart::attach(true))usbstart::attach();
+            }
+            return;
+        }
+    }
     if(n<=0){
         if(phase==Offer && Serial && now-lastOffer>=350){
             lastOffer=now;sendBytes((const uint8_t*)Ready,sizeof Ready-1);
@@ -335,9 +351,19 @@ void setup(){
     Serial.enableReboot(false);
     if(Serial.setRxBufferSize(4096)<Packet){panel::render("USB unavailable","Use G0 recovery",-2);return;}
     panel::render("PocketOS update","Checking your device",0);
+
+    const bool held=tud_inited()&&!tud_connected()&&!tud_mounted()&&!tud_suspended()&&
+                    !tud_task_event_ready()&&!Serial&&!Serial.available()&&usbstart::detach();
+    const uint32_t offAt=millis();
     canReturn=inventory();
     mbedtls_sha256_free(&sha);
     if(!canReturn){currentSize=0;memset(installed,0,32);}
+    if(held){
+        const uint32_t elapsed=millis()-offAt;
+        if(elapsed<420)delay(420-elapsed);
+        if(!usbstart::attach())usbstart::attach();
+    }
+    initial.start();
     offer();
 }
 void loop(){

@@ -212,7 +212,7 @@ template<class Pipe>
 __attribute__((noinline)) bool get(Pipe& pipe,const Address& a,const char* accept,const char* extra=""){
  char req[768];
  int n=snprintf(req,sizeof req,
-  "GET %s%s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: PocketOS/1.0-Beta-1 (Cardputer ADV)\r\nAccept: %s\r\nAccept-Encoding: identity\r\nConnection: close\r\n%s\r\n",
+  "GET %s%s HTTP/1.1\r\nHost: %s:%u\r\nUser-Agent: PocketOS/1.0-Beta-2 (Cardputer ADV)\r\nAccept: %s\r\nAccept-Encoding: identity\r\nConnection: close\r\n%s\r\n",
   a.path[0]=='/'?"":"/",a.path,a.host,a.port,accept,extra);
  return n>0&&size_t(n)<sizeof req&&pipe.send(req);
 }
