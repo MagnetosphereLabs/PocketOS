@@ -596,31 +596,44 @@ struct Flac {
   return true;
  }
 };
+bool allocationFailed=false;
 struct Mp {
  mp3dec_t codec{};
  u32 pos=0;
  unsigned skipped=0;
+ std::unique_ptr<MpegFrame> own;
  int16_t* block=nullptr;
  unsigned out=0,used=0;
  bool failed=false;
  ~Mp(){
   if(pocket_mp3_workspace)delete[] pocket_mp3_workspace->syn;
   delete pocket_mp3_workspace;pocket_mp3_workspace=nullptr;
-  delete[] block;
  }
- bool init(){
-  pocket_mp3_workspace=new(std::nothrow) mp3dec_scratch_t;
-  if(!pocket_mp3_workspace)return false;
-  pocket_mp3_workspace->syn=new(std::nothrow) float[18+15][2*32];
-  if(!pocket_mp3_workspace->syn)return false;
-  block=new(std::nothrow) int16_t[MINIMP3_MAX_SAMPLES_PER_FRAME];
-  return block!=nullptr;
+ static Mp* create(MpegFrame* shared){
+  using Row=float[2*32];
+  std::unique_ptr<Row[]> syn(new(std::nothrow) Row[18+15]);
+  if(!syn)return nullptr;
+  std::unique_ptr<mp3dec_scratch_t> work(new(std::nothrow) mp3dec_scratch_t);
+  if(!work)return nullptr;
+  std::unique_ptr<Mp> decoder(new(std::nothrow) Mp);
+  if(!decoder)return nullptr;
+  static_assert(sizeof(MpegFrame)==sizeof(int16_t)*MINIMP3_MAX_SAMPLES_PER_FRAME);
+  if(!shared){
+   decoder->own.reset(new(std::nothrow) MpegFrame);
+   if(!decoder->own)return nullptr;
+   shared=decoder->own.get();
+  }
+  decoder->block=shared->pcm;
+  work->syn=syn.release();
+  pocket_mp3_workspace=work.release();
+  return decoder.release();
  }
  bool refill(Stream& s,const Desc& d){
   used=out=skipped=0;
 
   for(int missing=0;missing<16&&d.end-pos>=8;missing++){
    const byte *h=s.at(pos,4);
+   if(!h&&s.fault){failed=true;return false;}
    u32 n=frameSize(h);
    if(!n||!hdr_compare(d.header,h)){
     if(!sync(s,pos,d.end,4096,d.header))return false;
@@ -644,7 +657,6 @@ struct Mp {
   return false;
  }
  bool open(Stream& s,const Desc& d,u32 ms){
-  if(!init())return false;
   pos=d.start;
   if(!ms)return refill(s,d);
 
@@ -693,7 +705,7 @@ struct Player {
  u32 phase=0,inStep=0,outStep=0;
  bool ready=false,tail=false,bad=false;
  explicit Player(const Reader& r):s(r){}
- bool open(bool converting,u32 ms){
+ bool open(bool converting,u32 ms,MpegFrame* shared){
   Tags nothing{nullptr};
   if(!d.read(s,nothing)||s.fault||ms>=d.duration())return false;
   if(!s.cache&&d.encoding!=Desc::Lossless)return false;
@@ -711,8 +723,9 @@ struct Player {
    return toWrite!=0;
   }
   if(d.encoding==Desc::Mpeg){
-   mp.reset(new(std::nothrow) Mp);
-   return mp&&mp->open(s,d,ms);
+   mp.reset(Mp::create(shared));
+   if(!mp){allocationFailed=true;return false;}
+   return mp->open(s,d,ms);
   }
   if(d.encoding!=Desc::Internal)return false;
   u32 start=u32(u64(ms)*d.hz/1000);
@@ -823,8 +836,12 @@ struct Player {
   }
   if(phase>=outStep){
    if(tail)return false;
-   phase-=outStep;last=next;
-   if(!sample(next)){tail=true;next=last;}
+   int following=0;
+   if(!sample(following)){
+    if(bad)return false;
+    tail=true;following=next;
+   }
+   phase-=outStep;last=next;next=following;
   }
 
   int delta=next-last;
@@ -850,10 +867,12 @@ bool inspect(const Reader& r,Track& t,Art* art){
 void end(){
  delete live;live=nullptr;
 }
-static bool open(const Reader& r,bool convert,uint32_t ms){
+static bool open(const Reader& r,bool convert,uint32_t ms,MpegFrame* shared=nullptr){
  end();
+ allocationFailed=false;
  auto p=new(std::nothrow) Player(r);
- if(!p||!p->open(convert,ms)){delete p;return false;}
+ if(!p||(!convert&&!p->s.cache)){allocationFailed=true;delete p;return false;}
+ if(!p->open(convert,ms,shared)){delete p;return false;}
  live=p;return true;
 }
 bool beginConversion(const Reader& r){return open(r,true,0);}
@@ -884,11 +903,19 @@ int convertChunk(void* dst,int capacity){
  return wrote;
 }
 bool begin(const Reader& r,uint32_t ms){return open(r,false,ms);}
-int decode(int16_t* mono,int samples){
+bool begin(const Reader& r,uint32_t ms,MpegFrame& shared){return open(r,false,ms,&shared);}
+bool memoryShort(){return allocationFailed;}
+static int decodeInto(int16_t* mono,int samples,bool playback){
  if(!live||live->toWrite||!mono||samples<0)return -1;
  auto& c=*live;
  int i=0,v;
  while(i<samples&&c.pull(v))mono[i++]=int16_t(v);
+ if(playback&&c.bad&&c.s.fault&&c.mp&&c.d.format==MP3&&c.inStep<=c.outStep){
+  c.mp->failed=false;c.s.fault=false;c.bad=false;
+  return i?i:-2;
+ }
  return c.bad?-1:i;
 }
+int decode(int16_t* mono,int samples){return decodeInto(mono,samples,false);}
+int decodePlayback(int16_t* mono,int samples){return decodeInto(mono,samples,true);}
 }

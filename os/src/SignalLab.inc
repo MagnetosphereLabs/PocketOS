@@ -33,6 +33,8 @@ struct Analysis{
  uint8_t format=0,counts[8]{};
  int8_t referenceRSSI[30]{},common=0;
  int learned=0;
+ uint32_t usableAt=0,coverage[8]{};
+ bool chart=false,rearmed=false,hasSample=false,comparing=false;
 };
 struct Nearby{
  uint32_t since=0,seen=0,attempt=0,measured=0;
@@ -53,8 +55,9 @@ struct Session{
  uint32_t frame=0,transition=0,readAt=0,sampleAt=0,scanAt=0,seenAt=0,retry=0,heldAt=0;
 
  Nearby local{};
- uint32_t fresh=0;
+ uint32_t fresh=0,linkAt=0;
  uint8_t channel=0,best=0;
+ bool connectedView=false;
  bool temporary=false,quiet=false,prepare=false,allow[2]{},roomMenu=false,heldLocal=false;
  link94::Reading ap{};
  link94::Capture capture;
@@ -70,7 +73,7 @@ static Session* live=nullptr;
 static Survey* map=nullptr;
 static Analysis* rx=nullptr;
 static uint32_t identity(){return live->ap.identity;}
-static uint32_t stamp(){return live->readAt;}
+static uint32_t stamp(){return live->linkAt;}
 static uint8_t format(){return rx?rx->format:0;}
 static Color tint(const Scene& c){
  return c.focus==rgb(0xffffff)?dayAccents[live->mode]:accents[live->mode];
@@ -123,7 +126,7 @@ static void stopAir(){
 static bool localView(){
  auto& s=*live;
  if(s.hold)return s.heldLocal;
- if(s.mode==BluetoothAir||linked||s.ap.identity||s.nearby[0])return false;
+ if(s.mode==BluetoothAir||s.connectedView||s.ap.identity||s.nearby[0])return false;
  return !map||(!s.roomMenu&&map->page==room::RoomHome&&!map->pending&&
                !map->fitted&&!map->modified&&!map->areas.dialog);
 }
@@ -260,6 +263,7 @@ static void select(Mode next,int direction){
  if(next==Signal){rx=nullptr;analysis.reset();surveyMemory.reset();}
  if(next>=Packets)new(&s.view.air) Rates{};
  s.mode=next;s.setup=s.hold=s.testing=false;s.row=0;s.started=false;
+ s.connectedView=linked;
  s.nearby[0]=0;s.ap={};s.failed=false;
  resetAnalysis();animate(direction);
 }
@@ -317,19 +321,63 @@ static void observe(){
  if(s.started&&now-s.readAt<140)return;
  s.started=true;s.readAt=now;
  auto ap=link94::read();
- if(s.ap.identity!=ap.identity||s.ap.gateway!=ap.gateway){
+ if(ap.identity)s.linkAt=now;
+ else if(s.ap.identity&&wifiOn&&!joining&&now-s.linkAt<500)return;
+ if(s.ap.identity!=ap.identity){
   stopNearby();s.local={};s.best=0;s.echo.stop();
   if(!s.nearby[0])resetAnalysis();
   if(s.mode==Stability&&s.ap.identity)s.testing=false;
- }
+ }else if(s.ap.gateway!=ap.gateway)s.echo.stop();
  s.ap=ap;
 }
 static bool recent(uint32_t t){
  return rx&&rx->dsp.frames&&int32_t(t-rx->accepted)<360;
 }
+static bool populated(const link94::Packet& p){
+ const bool shifted=(p.format-1)&3;
+ int count=0;
+ for(int k=-26;k<=26;k++){
+  if(!k||(k==1&&!shifted&&p.invalid))continue;
+  int i=((k+(shifted?32:64))&63)*2;
+  if((p.iq[i]||p.iq[i+1])&&++count>=13)return true;
+ }
+ return false;
+}
+static void checkFormat(Analysis& a){
+ if(a.dsp.valid){
+  if(a.comparing)link94::choose(a.inbox,a.format);
+  a.comparing=false;a.usableAt=now;return;
+ }
+ if(!a.comparing){
+  if(now-a.usableAt<2400)return;
+  memset(a.coverage,0,sizeof a.coverage);
+  a.comparing=true;a.usableAt=now;
+  link94::choose(a.inbox,0);return;
+ }
+ if(now-a.usableAt<1000)return;
+ a.comparing=false;a.usableAt=now;
+ int best=a.format,score=19;
+ for(int f=1;f<=7;f++){
+  uint32_t mask=a.coverage[f];
+  if(!mask)continue;
+  int slots=0,missed=0;
+  for(int i=0;i<25;i++){
+   if(mask&(1u<<i)){++slots;missed=0;}
+   else if(++missed>3){slots=0;break;}
+  }
+  if(slots>score){best=f;score=slots;}
+ }
+ if(best!=a.format){
+  resetAnalysis();rx->format=best;
+ }
+ link94::choose(rx->inbox,rx->format);
+}
 static void capture(bool ambient){
  auto& s=*live;auto& a=*rx;auto& d=a.dsp;
- if((ambient?(!s.local.active||s.local.sweep||!canTune()):(!s.ap.identity||(map&&!linked)))||scanning||joining||!wifiOn){
+ if(!ambient&&s.ap.identity&&!linked&&wifiOn&&!joining&&!scanning){
+  s.echo.stop();d.tick(now);return;
+ }
+ if((ambient?(!s.local.active||s.local.sweep||!canTune()):!s.ap.identity)||scanning||joining||!wifiOn){
 
   if(map&&s.capture.attached){resetAnalysis();s.started=false;return;}
   s.capture.stop();s.echo.stop();return;
@@ -339,32 +387,50 @@ static void capture(bool ambient){
   if(s.failed&&now-s.retry<2500)return;
   auto ref=s.ap;
   if(ambient)ref.channel=s.local.ch;
+  if(a.comparing){link94::choose(a.inbox,a.format);a.comparing=false;}
   s.retry=now;s.failed=!s.capture.start(a.inbox,ref);
   if(s.failed)return;
-  a.start=now;
+  a.start=a.usableAt=now;
  }
  if(!ambient&&s.assist)s.echo.step(now,s.ap.gateway,false);else s.echo.stop();
 
  link94::Packet p;
  for(int j=0;j<8&&a.inbox.pop(p);++j){
-  if(map&&int32_t(now-p.ms)>300)continue;
+  if(p.format<1||p.format>7||(map&&int32_t(now-p.ms)>300))continue;
   if(!a.format){
-   if(p.format<1||p.format>7)continue;
+   if(!ambient&&!populated(p))continue;
    if(a.counts[p.format]<255)++a.counts[p.format];
    if(now-a.start<950)continue;
    for(int f=1;f<=7;f++)if(a.counts[f]>a.counts[a.format])a.format=f;
    link94::choose(a.inbox,a.format);
   }
-  if(p.format!=a.format)continue;
+  if(p.format!=a.format){
+   uint32_t age=p.ms-a.usableAt;
+   if(a.comparing&&age<1000&&populated(p))a.coverage[p.format]|=1u<<(age/40);
+   continue;
+  }
   if(d.push(p.ms,p.iq,p.invalid,((p.format-1)&3)!=0)){
-   a.accepted=p.ms;
+   a.accepted=p.ms;a.hasSample=true;a.rearmed=false;
    if(map&&!ambient)room::feed98(*map,p.ms,s.ap.identity,p.format,d.latestBands(),
                        p.dbm<0&&p.dbm>-128?p.dbm:s.ap.db,sensors::snapshot());
   }
  }
  d.tick(now);
- if((a.format||ambient)&&now-a.start>4000&&(!a.accepted||int32_t(now-a.accepted)>3500)){
-  resetAnalysis();return;
+ if(!ambient&&a.format)checkFormat(a);
+ else if(ambient&&!map){
+  if(recent(now)&&(s.mode==Change?(d.valid&&d.progress):d.slots>=5)){
+   a.usableAt=now;a.chart=true;
+  }else if(a.chart&&now-a.usableAt>=4000)a.chart=false;
+ }
+ if(!s.capture.attached)return;
+ if(now-a.start>4000&&(!a.hasSample||int32_t(now-a.accepted)>3500)){
+  s.echo.stop();
+  if(!ambient&&a.hasSample&&!a.rearmed){
+   s.capture.stop();d.gap();a.rearmed=true;
+   if(map){map->window.cut(now);map->route.samples.cut(now);}
+   return;
+  }
+  resetAnalysis();rx->rearmed=!ambient;return;
  }
  if(!ambient&&!map&&a.learned<d.progress&&s.ap.db>-128){
   auto r=a.referenceRSSI;r[a.learned++]=s.ap.db;
@@ -440,6 +506,24 @@ static void scale(airMeter::Counts& v,uint32_t dt){
  for(auto& n:v.mix)n=uint32_t((uint64_t(n)*1000+dt/2)/dt);
  v.bytes=uint32_t((uint64_t(v.bytes)*1000+dt/2)/dt);
 }
+static void startNearby(){
+ auto& s=*live;auto& m=s.local;
+ if(m.busy&&now-m.attempt<2000)return;
+ const bool peak=s.mode==Packets&&s.view.air.peak;
+ resetAnalysis();
+ if(peak)s.view.air.peak=true;
+ m={};m.attempt=now;m.original=airMeter::channel();
+ if(!m.original||!airMeter::start(airMeter::Wifi)){m.busy=true;return;}
+ m.active=true;m.ch=m.original;m.since=m.measured=now;
+ memset(m.peaks,-128,sizeof m.peaks);
+ if(airMeter::range(m.first,m.last)){
+  if(s.channel&&(s.channel<m.first||s.channel>m.last))s.channel=0;
+  auto preferred=s.channel;
+  if(!preferred&&s.best>=m.first&&s.best<=m.last&&now-s.fresh<20000)preferred=s.best;
+  auto first=preferred?preferred:m.first;
+  if(airMeter::tune(first)){m.ch=first;m.sweep=!preferred;}
+ }
+}
 static void measureNearby(){
  auto& s=*live;auto& m=s.local;
  if(!canTune()){
@@ -447,25 +531,8 @@ static void measureNearby(){
   if(!wifiOn)m={};
   return;
  }
- if(!m.active){
-  if(m.busy&&now-m.attempt<2000)return;
-  const bool peak=s.mode==Packets&&s.view.air.peak;
-  resetAnalysis();
-  if(peak)s.view.air.peak=true;
-  m={};m.attempt=now;m.original=airMeter::channel();
-  if(!m.original||!airMeter::start(airMeter::Wifi)){m.busy=true;return;}
-  m.active=true;m.ch=m.original;m.since=now;
-  memset(m.peaks,-128,sizeof m.peaks);
-  if(airMeter::range(m.first,m.last)){
-   if(s.channel&&(s.channel<m.first||s.channel>m.last))s.channel=0;
-   auto preferred=s.channel;
-   if(!preferred&&s.best>=m.first&&s.best<=m.last&&now-s.fresh<20000)preferred=s.best;
-   auto first=preferred?preferred:m.first;
-   if(airMeter::tune(first)){m.ch=first;m.sweep=!preferred;}
-  }
-  return;
- }
- if(m.ch!=airMeter::channel()){stopNearby();return;}
+ if(!m.active){startNearby();return;}
+ if(m.ch!=airMeter::channel()){stopNearby();startNearby();return;}
  const uint32_t dt=now-m.since;
  if(dt<(m.sweep?210u:s.mode==Packets?1000u:500u))return;
  auto v=airMeter::take();
@@ -487,7 +554,7 @@ static void measureNearby(){
  }
  if(v.levels)m.seen=now;
  else if(!s.channel&&now-(m.seen?m.seen:m.measured)>4000){
-  s.best=0;stopNearby();return;
+  s.best=0;stopNearby();startNearby();return;
  }
  m.summary=v;
  if(s.mode==Packets){
@@ -536,7 +603,8 @@ bool tick(bool visible){
  if(s.suspended){s.suspended=false;s.started=false;animate();}
  if(s.mode==Signal)handleScan();
  if(!s.hold&&!s.setup){
-  power();
+  s.connectedView=linked;
+  if(s.mode==BluetoothAir||(!linked&&!s.ap.identity))power();
   if(s.mode<Packets)observe();
   const bool ambient=localView();
   if(ambient)measureNearby();
@@ -571,7 +639,7 @@ static void setHold(bool hold){
  s.heldLocal=hold&&localView();s.hold=hold;s.cursor=0;
  if(hold){
   stop();s.heldAt=now;
-  if(s.mode==Spectrum)s.cursor=51-std::min(51,int(s.view.spectrum.cursor));
+  if(s.mode==Spectrum&&(!s.heldLocal||rx->chart))s.cursor=51-std::min(51,int(s.view.spectrum.cursor));
  }else{
   if(rx)rx->dsp.gap();
   if(!localView()&&s.mode==Stability&&s.view.stability.count){
@@ -590,7 +658,7 @@ bool back(){
  if(!live)return false;
  auto& s=*live;
  if(s.setup){options(false);return true;}
- if(map&&s.roomMenu&&!linked&&!s.ap.identity&&map->page==room::RoomHome&&
+ if(map&&s.roomMenu&&!s.connectedView&&!s.ap.identity&&map->page==room::RoomHome&&
     !map->pending&&!map->fitted&&!map->modified&&!map->areas.dialog){
   s.roomMenu=false;resetAnalysis();animate(-1);return true;
  }
@@ -687,8 +755,11 @@ void key(int k){
  if(localView()&&s.mode<Packets){
   if(k==8){stop();s.best=0;s.local={};resetAnalysis();s.hold=false;animate(-1);return;}
   if(map)return;
-  if(!rx){
-   if(enter){if(s.hold||s.local.n)setHold(!s.hold);return;}
+  if(!rx||!rx->chart){
+   if(enter){
+    if(s.hold||std::any_of(s.local.samples,s.local.samples+s.local.n,[](int db){return db!=-128;}))setHold(!s.hold);
+    return;
+   }
    if(dy&&s.hold){s.cursor=std::clamp(s.cursor-dy,0,std::max(0,s.local.n-1));return;}
   }
  }

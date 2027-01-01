@@ -25,42 +25,90 @@ struct Parts {
    return !mbedtls_gcm_auth_decrypt(&aes,n,wire,12,reinterpret_cast<const u8*>(&aad),
                                     sizeof aad,wire+12,16,wire+28,clear);
   }
-  bool open(pfs::File& manifest,u32 keyOffset,const char* name,u32 i,u32 absolute){
+  bool open(pfs::File& manifest,u32 keyOffset,const char* name,u32 i,u32 absolute,u8* sector=nullptr){
    if(!close()||!cardOK()||uint64_t(keyOffset)+32ull*(i+1)>pfs::size(&manifest))return false;
    alignas(4) u8 key[32];
+   // ESP32-S3 GCM retains per-key state. Start fresh for each music segment.
+   mbedtls_gcm_free(&aes);mbedtls_gcm_init(&aes);
    const bool valid=pfs::seek(&manifest,keyOffset+32*i)==FR_OK&&readAll(manifest,key,sizeof key)&&
                     !mbedtls_gcm_setkey(&aes,MBEDTLS_CIPHER_ID_AES,key,256);
    mbedtls_platform_zeroize(key,sizeof key);
-   if(!valid||f_open(&file,name,FA_READ)!=FR_OK)return false;
+   if(!valid)return false;
+   const auto rc=sector?f_open_window(&file,name,FA_READ,sector,512):f_open(&file,name,FA_READ);
+   if(rc!=FR_OK)return false;
    index=absolute;
    char magic[sizeof Signature];
    alignas(4) u8 map[Pages/8],wire[28+sizeof map];
    if(f_size(&file)!=Base+Pages*Packet||!fetch(magic,sizeof magic)||
-      memcmp(magic,Signature,sizeof magic)||!fetch(wire,sizeof wire)||
-      !decrypt(wire,map,sizeof map,UINT32_MAX-index))return false;
+      memcmp(magic,Signature,sizeof magic)||!fetch(wire,sizeof wire))return false;
+   if(!decrypt(wire,map,sizeof map,UINT32_MAX-index))return false;
    for(auto b:map)if(b!=0xff)return false;
    return true;
   }
  };
 
+ struct Ready:Segment {
+  alignas(4) u8 sector[512];
+  std::unique_ptr<Ready> next;
+  ~Ready(){close();}
+ };
  struct Window:Segment {
   alignas(4) u8 clear[Page];
-  std::unique_ptr<u8[]> wire{new(std::nothrow) u8[Packet+Base%4]};
+  alignas(4) u8 sector[512];
+  static_assert(sizeof(audio::MpegFrame)>=Packet+Base%4);
+  std::unique_ptr<audio::MpegFrame> frame{new(std::nothrow) audio::MpegFrame};
   u32 cached=UINT32_MAX;
-  ~Window(){mbedtls_platform_zeroize(clear,sizeof clear);}
-  bool load(pfs::File& manifest,u32 id,u32 keyOffset,u32 i,u32 absolute,u32 slot){
-   if(index!=absolute){
+  std::unique_ptr<Ready> ready;
+  bool smallReads=false;
+  void stage(pfs::File& manifest,u32 id,u32 keyOffset,const usb::Span& span){
+   if(!span.count||span.count>8||index==UINT32_MAX||ready)return;
+   for(u32 i=0;i<span.count;++i){
+    if(index==span.first+i)continue;
+#ifdef POCKET_NATIVE_PAGING
+    if(ESP.getFreeHeap()<12288+sizeof(Ready))break;
+#endif
+    std::unique_ptr<Ready> next(new(std::nothrow) Ready);
+    if(!next)break;
     char path[64];usb::partPath(path,id,i);
-    if(!open(manifest,keyOffset,path,i,absolute))return false;
-   }else if(cached==slot)return true;
+    if(!next->open(manifest,keyOffset,path,i,span.first+i,next->sector))break;
+    next->next=std::move(ready);
+    ready=std::move(next);
+   }
+  }
+  void invalidate(){
+   ready.reset();close();cached=UINT32_MAX;
+   mbedtls_platform_zeroize(clear,sizeof clear);
+   mbedtls_gcm_free(&aes);mbedtls_gcm_init(&aes);
+  }
+  ~Window(){
+   close();mbedtls_platform_zeroize(clear,sizeof clear);
+   if(frame)mbedtls_platform_zeroize(frame.get(),sizeof *frame);
+  }
+  bool load(pfs::File& manifest,u32 id,u32 keyOffset,u32 i,u32 absolute,u32 slot){
+   const u32 page=absolute*Pages+slot;
+   if(cached==page)return true;
+   Segment* source=this;
+   if(index!=absolute){
+    for(auto item=ready.get();item;item=item->next.get()){
+     if(item->index==absolute){source=item;break;}
+    }
+    if(source==this){
+     char path[64];usb::partPath(path,id,i);
+     if(!open(manifest,keyOffset,path,i,absolute,sector))return false;
+    }
+   }
    const u32 target=Base+slot*Packet;
-   if(f_tell(&file)!=target&&(f_lseek(&file,target)!=FR_OK||f_tell(&file)!=target))return false;
+   auto& stream=source->file;
+   if(f_tell(&stream)!=target&&(f_lseek(&stream,target)!=FR_OK||f_tell(&stream)!=target))return false;
 
-   u8* buf=wire.get();
-   if(!fetch(buf+Base%4,Packet))return false;
+   u8* buf=reinterpret_cast<u8*>(frame.get());
+   if(smallReads){
+    for(u32 off=0;off<Packet;off+=512)
+     if(!source->fetch(buf+Base%4+off,std::min(512u,Packet-off)))return false;
+   }else if(!source->fetch(buf+Base%4,Packet))return false;
    memmove(buf,buf+Base%4,Packet);
-   if(!decrypt(buf,clear,Page,index*Pages+slot))return false;
-   cached=slot;
+   if(!source->decrypt(buf,clear,Page,page))return false;
+   cached=page;
    return true;
   }
  };
@@ -68,7 +116,7 @@ struct Parts {
  void close(){window.reset();}
  bool prepare(){
   if(!window)window.reset(new(std::nothrow) Window);
-  if(window&&window->wire)return true;
+  if(window&&window->frame)return true;
   close();return false;
  }
  bool read(pfs::File& manifest,u32 id,u32 keyOffset,u32 off,void* dst,size_t n){
@@ -81,7 +129,8 @@ struct Parts {
   for(size_t done=0;done<n;){
    const u32 i=off/usb::PartBytes,slot=(off%usb::PartBytes)/Page,at=off%Page;
    if(!window->load(manifest,id,keyOffset,i,span.first+i,slot)){
-    close();
+    window->invalidate();
+    window->smallReads=true;
     if(done)mbedtls_platform_zeroize(dst,done);
     return false;
    }

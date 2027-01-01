@@ -50,7 +50,8 @@ struct Recovery {
 
  bool detached(){
   FILINFO fi{};
-  auto rc=f_stat("0:/Pocket/Swap/MusicUSB",&fi);
+  const char folder[26]="0:/Pocket/Swap/MusicUSB";
+  auto rc=f_stat(folder,&fi);
   if((rc!=FR_NO_PATH&&rc!=FR_NO_FILE)||!cardOK())return false;
   if(rec.id&&rec.span.count){
    char live[64];filePath(live,'0',rec.id);

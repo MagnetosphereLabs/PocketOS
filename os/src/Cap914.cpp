@@ -416,7 +416,7 @@ bool meshRange(uint8_t preset,uint8_t bw,uint32_t& first,uint32_t& last){
   if(!preset||preset>presetCount()||bw>=4)return false;
   const auto center=profiles[preset-1].khz;
   const uint32_t low=center<900000?869400:center>=920000?920000:center>=915000?915000:902000;
-  const uint32_t high=center<900000?869650:923000;
+  const uint32_t high=preset==1?928000u:(center<900000?869650u:923000u);
   const uint32_t edge=(MeshWidths[bw]+1999u)/2000u;
   first=low+edge;last=high-edge;
   return first<=last;

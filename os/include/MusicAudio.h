@@ -11,7 +11,11 @@ uint32_t convertedSize();
 
 int convertChunk(void* dst,int capacity);
 bool begin(const Reader&,uint32_t ms);
+struct alignas(4) MpegFrame {int16_t pcm[2*1152];};
+bool begin(const Reader&,uint32_t ms,MpegFrame&);
+bool memoryShort();
 
 int decode(int16_t* mono,int samples);
+int decodePlayback(int16_t* mono,int samples);
 void end();
 }

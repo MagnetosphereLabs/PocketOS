@@ -482,6 +482,8 @@ struct Stage:Geometry {
   if(!finish())return false;
   if(keys){
    Byte key[32]{};
+   // ESP32-S3 GCM retains per-key state. Start fresh for each music segment.
+   mbedtls_gcm_free(&aes);mbedtls_gcm_init(&aes);
    const bool ok=keys->derive(i,key)&&!mbedtls_gcm_setkey(&aes,MBEDTLS_CIPHER_ID_AES,key,256);
    mbedtls_platform_zeroize(key,sizeof key);
    if(!ok)return stopped("Cannot unlock music");

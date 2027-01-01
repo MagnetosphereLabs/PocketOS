@@ -1,6 +1,7 @@
 #include "MusicLibrary.h"
 #include "MusicAudio.h"
 #include "MusicUSB.h"
+#include "Native.h"
 #include "UserFiles.h"
 #include "Vault50.h"
 #include "Storage.h"
@@ -156,15 +157,19 @@ bool dropDuplicate(const char* extra,const char* live){
 struct SongFile {
 #ifdef PM_WRITE_ONCE
  Parts parts;
- u32 id=0;
 #endif
+ u32 id=0;
+ char drive=0;
+ int8_t shard=0;
+ bool card=false,blocked=false,streaming=false;
+ u8 domain=0,token[12]{},version[12]{},failures=0;
+ u32 bytes=0,resumeAt=0,failedAt=0;
  pfs::File file{};
  u32 offset=0;
  Reader reader{};
  ~SongFile(){if(file.active)pfs::close(&file);}
- static bool read(void* ctx,u32 off,void* dst,size_t n){
-  auto& f=*static_cast<SongFile*>(ctx);
-  if(off>f.reader.size||n>f.reader.size-off)return false;
+ bool fetch(u32 off,void* dst,size_t n){
+  auto& f=*this;
 #ifdef PM_WRITE_ONCE
   const auto& run=f.parts.span;
   if(run.count){
@@ -185,18 +190,84 @@ struct SongFile {
 #endif
   return pfs::seek(&f.file,f.offset+off)==FR_OK&&pfs::readMusic(f.file,dst,n);
  }
- bool open(const Song& s,Track& track,bool image){
+ bool recover(u32 off,void* dst,size_t n){
+  if(!failures)failedAt=millis();
+  bool stop=false;
+  char name[64];filePath(name,drive,id,false,shard);
+  const u32 started=millis();
+  for(unsigned attempt=0;attempt<(streaming?1u:3u);attempt++){
+#ifdef PM_WRITE_ONCE
+   if(parts.window)parts.window->invalidate();
+   if(!vault50::key()){stop=true;break;}
+#endif
+   if(file.active)pfs::close(&file);
+   if(card!=(drive=='0'&&pocketfiles::sd())||u32(millis()-started)>1500){stop=true;break;}
+   if(card){
+    if(!storage::mounted()){stop=true;break;}
+#ifdef PM_WRITE_ONCE
+    if((failures||attempt)?!storage::recoverCard():!storage::sameCard())continue;
+#else
+    if(!storage::sameCard())continue;
+#endif
+   }
+   if(pfs::open(&file,name,FA_READ)!=FR_OK)continue;
+   if(file.domain!=domain||file.bytes!=bytes||memcmp(token,file.id,sizeof token)||
+      memcmp(version,file.revision,sizeof version)){stop=true;break;}
+   Header h{};usb::Span span{};
+   if(!header(file,h,&span))continue;
+   if(h.track.id!=id||h.bytes!=reader.size||offset!=dataOffset(h)+(span.count?sizeof span:0)){stop=true;break;}
+#ifdef PM_WRITE_ONCE
+   if(span.head!=parts.span.head||span.count!=parts.span.count||span.first!=parts.span.first){stop=true;break;}
+#endif
+   if(fetch(off,dst,n)){failures=0;return true;}
+  }
+  if(file.active)pfs::close(&file);
+  blocked=stop||!streaming||++failures>=4||u32(millis()-failedAt)>1800;
+  if(!blocked){
+   resumeAt=millis()+(40u<<(failures-1));
+#ifdef POCKET_NATIVE_PAGING
+   if(ESP.getFreeHeap()<16*1024)native04::pressure(20*1024);
+#endif
+  }
+  memset(dst,0,n);return false;
+ }
+ static bool read(void* ctx,u32 off,void* dst,size_t n){
+  auto& f=*static_cast<SongFile*>(ctx);
+  if(off>f.reader.size||n>f.reader.size-off||(!dst&&n))return false;
+  if(!n)return true;
+  if(f.blocked){memset(dst,0,n);return false;}
+  return (!f.failures&&f.fetch(off,dst,n))||f.recover(off,dst,n);
+ }
+ bool start(u32 ms){
+#ifdef PM_WRITE_ONCE
+  if(parts.window){
+   u8 sample=0;
+   if(!read(this,parts.span.head,&sample,1))return false;
+   return audio::begin(reader,ms,*parts.window->frame);
+  }
+#endif
+  return audio::begin(reader,ms);
+ }
+ bool open(const Song& s,Track& track,bool image,bool* shortMemory=nullptr){
   if(s.drive=='0'&&pocketfiles::sd()&&!cardOK())return false;
   char name[64];filePath(name,s.drive,s.id,false,s.shard);
   Header h{};
   usb::Span run{};
-  if(pfs::open(&file,name,FA_READ)!=FR_OK||!header(file,h,&run)||h.track.id!=s.id)return false;
+  auto rc=pfs::open(&file,name,FA_READ);
+  if(rc==FR_NOT_ENOUGH_CORE&&shortMemory)*shortMemory=true;
+  if(rc!=FR_OK||!header(file,h,&run)||h.track.id!=s.id)return false;
+  id=s.id;drive=s.drive;shard=s.shard;card=drive=='0'&&pocketfiles::sd();blocked=false;
+  domain=file.domain;bytes=file.bytes;
+  memcpy(token,file.id,sizeof token);memcpy(version,file.revision,sizeof version);
   track=h.track;offset=dataOffset(h);reader={h.bytes,this,read};
   if(run.count){
 #ifdef PM_WRITE_ONCE
    if(s.drive!='0'||!pocketfiles::sd())return false;
-   parts.span=run;id=s.id;offset+=sizeof run;
-   if(!image&&!parts.prepare())return false;
+   parts.span=run;offset+=sizeof run;
+   if(!image&&!parts.prepare()){
+    if(shortMemory)*shortMemory=true;
+    return false;
+   }
 #else
    return false;
 #endif
@@ -211,10 +282,19 @@ struct SongFile {
 };
 struct Audio {
  SongFile song;
- int16_t pcm[2][Frames];
+ std::unique_ptr<int16_t[]> pcm[2];
 
  std::unique_ptr<int16_t[]> lead;
  int prepared=0;
+ int fill(int16_t* dst){
+#ifdef PM_WRITE_ONCE
+  if(song.streaming){
+   const int n=audio::decodePlayback(dst,Frames);
+   return n==-2&&!song.failures&&!song.blocked?-1:n;
+  }
+#endif
+  return audio::decode(dst,Frames);
+ }
  int next=0,frames[2]{};
  uint64_t samples=0;
  bool eof=false;
@@ -226,7 +306,7 @@ struct Import {
  Header h{};
  char name[256]{};
  char stage[64]{},final[64]{};
- u8 data[1024];
+ alignas(4) u8 data[1024];
  usb::Span run{};
  u32 processed=0,adopted=0,keyIndex=0;
  bool publishing=false,inspected=false;
@@ -281,6 +361,8 @@ struct Engine {
  Audio* player=nullptr;
  Import* import=nullptr;
  u32 primeAt=0,ordinal=0;
+ u32 retryAt=0,pressureAt=0;
+ u8 retries=0;
  bool usbOpen=false;
  void say(const char* s){text(view.status,s);}
  void oom(){say("Low memory. Close another app.");}
@@ -527,7 +609,7 @@ struct Engine {
   artwork(0,nullptr);
  }
  void prime(){
-  primeAt=millis();
+  primeAt=millis();retries=0;
   view.playing=true;markDirty=true;
  }
  bool choose(int item){
@@ -583,9 +665,31 @@ struct Engine {
   Feed(){if(previous<3)vTaskPrioritySet(nullptr,3);}
   ~Feed(){if(previous<3)vTaskPrioritySet(nullptr,previous);}
  };
+ void deferPlayback(){
+  audio::end();delete player;player=nullptr;
+  const u32 t=millis();
+  if(!retries)pressureAt=t;
+  if(t-pressureAt>=3500||retries>=18){
+   halt();say("Not enough memory for playback");return;
+  }
+  if(++retries==3&&view.current.art){
+   artwork(0,nullptr);view.current.art=false;
+  }
+#ifdef POCKET_NATIVE_PAGING
+  u32 target=64*1024;
+  if(retries>1&&ESP.getMaxAllocHeap()>=12*1024)
+   target=std::max<u32>(target,ESP.getFreeHeap()+4096);
+  native04::pressure(target);
+#endif
+  retryAt=t+60*std::min(4,int(retries));
+ }
+ void playbackFailure(){
+  halt();say("Cannot read audio");
+ }
  void pump(bool advanceTrack=true){
   if(!view.playing||!reap())return;
   if(!player){
+   if(retries&&int32_t(millis()-retryAt)<0)return;
    if(!pocket::music::ready()){
     if(u32(millis()-primeAt)>=2500){halt();say("Audio busy");}
     return;
@@ -594,22 +698,57 @@ struct Engine {
    if(cat->ids.find(view.current.id,s)<0){forget();say("Track unavailable");return;}
    cat->ids.park();
    player=new(std::nothrow) Audio;
-   if(!player){halt();oom();return;}
-   if(!player->song.open(s,view.current,false)||!audio::begin(player->song.reader,view.position)){
-    halt();say("Check track, storage or memory");return;
+   if(!player){deferPlayback();return;}
+   bool shortMemory=false;
+   if(!player->song.open(s,view.current,false,&shortMemory)){
+    if(shortMemory){deferPlayback();return;}
+    halt();say("Track unavailable. Check storage.");return;
    }
+   view.current.art=coverID==s.id;
+   if(!player->song.start(view.position)){
+#ifdef POCKET_NATIVE_PAGING
+    if(audio::memoryShort()){deferPlayback();return;}
+#endif
+    playbackFailure();return;
+   }
+   for(auto& block:player->pcm){
+    block.reset(new(std::nothrow) int16_t[Frames]);
+    if(!block){deferPlayback();return;}
+   }
+   retries=0;
+   pressureAt=millis()-250;
    player->samples=uint64_t(view.position)*48;
 
    if(ESP.getFreeHeap()>=16*1024)
     player->lead.reset(new(std::nothrow) int16_t[Frames]);
+#ifdef PM_WRITE_ONCE
+   auto& song=player->song;
+   song.streaming=view.current.format==audio::MP3;
+   if(song.parts.window)song.parts.window->stage(song.file,song.id,song.offset,song.parts.span);
+#endif
 
   }
   Audio& a=*player;
   auto queued=M5.Speaker.isPlaying(Channel);
+  if(!a.prepared&&(a.song.blocked||a.song.failures)){
+   if(a.song.blocked){if(!queued)playbackFailure();return;}
+   a.lead.reset();
+   if(int32_t(millis()-a.song.resumeAt)<0)return;
+  }
+#ifdef POCKET_NATIVE_PAGING
+  if(view.current.format==audio::MP3&&!a.eof&&!a.prepared&&u32(millis()-pressureAt)>=250){
+   pressureAt=millis();
+   if(ESP.getFreeHeap()<8*1024){
+    a.lead.reset();
+    native04::pressure(16*1024);
+   }
+  }
+#endif
   if(queued>=2){
    if(!a.eof&&a.lead&&!a.prepared){
     [[maybe_unused]] Feed feeding;
-    a.prepared=audio::decode(a.lead.get(),Frames);
+    a.prepared=a.fill(a.lead.get());
+    if(a.prepared==-2){a.prepared=0;return;}
     if(!a.prepared)a.eof=true;
    }
    return;
@@ -621,12 +760,14 @@ struct Engine {
   if(!a.eof){
    [[maybe_unused]] Feed feeding;
    int count=a.prepared;
-   if(count>0&&count<=Frames)memcpy(a.pcm[a.next],a.lead.get(),count*sizeof(int16_t));
-   if(!count)count=audio::decode(a.pcm[a.next],Frames);
+   auto pcm=a.pcm[a.next].get();
+   if(count>0&&count<=Frames)memcpy(pcm,a.lead.get(),count*sizeof(int16_t));
+   if(!count)count=a.fill(pcm);
    a.prepared=0;
-   if(count<0||count>Frames){halt();say("Cannot read audio");return;}
+   if(count==-2)return;
+   if(count<0||count>Frames){playbackFailure();return;}
    if(count){
-    if(!M5.Speaker.playRaw(a.pcm[a.next],count,48000,false,1,Channel,false)){
+    if(!M5.Speaker.playRaw(pcm,count,48000,false,1,Channel,false)){
      halt();say("Playback interrupted");return;
     }
     a.frames[a.next]=count;a.next^=1;a.samples+=count;
@@ -866,9 +1007,14 @@ struct Engine {
   if(j.publishing){
    if(j.adopted<j.run.count){
     if(!usb::adopt(j.run,j.h.track.id,j.adopted))return -1;
+    // Verify the moved segment with the saved key and a fresh playback reader.
+    Parts::Segment part;
+    char path[64];usb::partPath(path,j.h.track.id,j.adopted);
+    if(!part.open(j.file,dataOffset(j.h)+sizeof j.run,path,j.adopted,
+                  j.run.first+j.adopted,j.data)||!part.close())return -1;
     ++j.adopted;return 0;
    }
-   if(!cardOK())return -1;
+   if(pfs::close(&j.file)!=FR_OK||!cardOK())return -1;
    j.created=false;
    if(pfs::move(j.stage,j.final)!=FR_OK)return -1;
    view.progress=100;return 1;
@@ -892,7 +1038,11 @@ struct Engine {
    if(pfs::close(&j.file)!=FR_OK||
       (j.stage[0]=='0'&&pocketfiles::sd()&&!cardOK()))return -1;
    view.step=5;
-   if(j.run.count){j.publishing=true;j.verify=false;return 0;}
+   if(j.run.count){
+    j.stream.cancel(j.file);
+    if(pfs::open(&j.file,j.stage,FA_READ)!=FR_OK)return -1;
+    j.publishing=true;j.verify=false;return 0;
+   }
    j.created=false;
    if(pfs::move(j.stage,j.final)!=FR_OK){j.publishing=true;return -1;}
    return 1;

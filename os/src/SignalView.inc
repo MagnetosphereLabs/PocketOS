@@ -321,20 +321,20 @@ static void view(Scene& c){
  if(s.setup){configuration(c);return;}
  if(localView()){
   const bool showFrames=s.mode==Packets&&(s.hold||(!waiting()&&s.local.active&&!s.local.sweep&&s.view.air.count));
-  const bool showCsi=rx&&!map&&rx->dsp.frames&&
-    (s.hold||(s.local.active&&!s.local.sweep&&recent(now)&&
-      (s.mode!=Change||(rx->dsp.valid&&rx->dsp.progress))));
+  const bool showCsi=rx&&!map&&rx->chart&&
+    (s.hold||(s.local.active&&!s.local.sweep));
   if(!showFrames&&!showCsi){localViewDraw(c);return;}
  }
  if(s.mode>=Packets){airView(c);return;}
  if(map){room::view(*map,c,now);return;}
  if(rx&&!localView()&&(!s.ap.identity||!rx->dsp.frames||s.failed)){
   bool wifi=s.ap.identity;
-  header(c,titles[s.mode],wifi?"CSI":"Offline",tint(c));
-  waitView(c,!wifi?"Connect to Wi-Fi":s.failed?"CSI unavailable":"Listening for CSI",
-     !wifi?"Open Settings, then Wi-Fi":s.failed?"Retrying the Wi-Fi driver":
-     s.echo.failed?"Router assist unavailable":s.assist&&now-s.retry>5500?"Check router or try passive":
-     s.assist?"Place on a steady surface":"Tab   Enable assisted sampling",wifi);
+  header(c,titles[s.mode],wifi?"CSI":"Wi-Fi",tint(c));
+  waitView(c,!wifi?"Checking Wi-Fi":s.failed?"CSI unavailable":"Listening for CSI",
+     !wifi||s.failed?"Retrying automatically":
+     s.echo.failed||(!s.ap.gateway&&s.assist)?"Router assist unavailable":
+     !s.assist?"Tab   Enable assisted sampling":
+     rx->rearmed?"Retrying automatically":"Place on a steady surface",true);
   footer(c,wifi?(s.assist?"Router assist":"Passive"):"Signal Lab","Tab   Options",tint(c));return;
  }
  switch(s.mode){
