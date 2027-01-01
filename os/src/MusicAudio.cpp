@@ -1,4 +1,5 @@
 #include "MusicAudio.h"
+#include "Ascii.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -157,9 +158,17 @@ static void text(char* dst,size_t cap,const byte *p,size_t n,byte enc=3){
   unsigned c=wide?(little?le16(p+i):be16(p+i)):p[i];
   i+=wide?2:1;
   if(!c)break;
-  if(enc==3&&(c&0xc0)==0x80)continue;
+  if(c>=128){
+   if(enc==3){
+    const char* s=reinterpret_cast<const char*>(p+i-1);
+    c=ascii::next(s,reinterpret_cast<const char*>(p+n));
+    i=reinterpret_cast<const byte*>(s)-p;
+   }else if(wide&&(c&0xfc00)==0xdc00)continue;
+   else c=ascii::closest(c);
+   if(!c)continue;
+  }
   if(c<=32){if(!used||dst[used-1]==' ')continue;c=' ';}
-  if(c>=127)c='?';
+  if(c==127)c='?';
   dst[used++]=char(c);
  }
  while(used&&dst[used-1]==' ')used--;

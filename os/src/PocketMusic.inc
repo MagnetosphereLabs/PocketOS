@@ -482,9 +482,10 @@ static void player(int x){
   int shift=titleShift(excess,now-s.entered);
   const char* first=t.title;
   while(*first&&shift){
-   char ch[]={*first,0};int w=width(ch,font);
+   const char* next=first;
+   char ch[]={ascii::next(next),0};int w=width(ch,font);
    if(w>shift)break;
-   shift-=w;++first;
+   shift-=w;first=next;
   }
   shift=std::min(shift,9);
   c.text(x+73-shift,34,first,font,c.fg,156+shift);

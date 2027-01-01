@@ -56,6 +56,7 @@
 #include "ClockText.h"
 #include "Instruments.h"
 #include "Paint.h"
+#include "Ascii.h"
 #include "Screen.h"
 #include "Calendar.h"
 #include "Battery.h"

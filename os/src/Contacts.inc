@@ -641,7 +641,7 @@ static void avatar(int x,int y,const char* title,bool selected){
  c.dot(x,y,10,selected?c.focus:c.plate);
  Color ink=c.accent;
  if(title){
-  char first[]={*title,0};
+  char first[]={ascii::first(title),0};
   if(*first>='a'&&*first<='z')*first-=32;
   c.text(x,y,first,Nav,ink,16,1);
  }else{

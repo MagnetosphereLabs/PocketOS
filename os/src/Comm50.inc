@@ -1407,12 +1407,14 @@ static int threadLine(const char*& src,char* out){
  const char* split=nullptr;
  while(*src&&len<54&&*src!='\n'&&*src!='\r'){
   unsigned char c=*src;
-  const char ch[2]={c=='\t'?' ':char(c>=32&&c<127?c:'?'),0};
+  const char* next=src;
+  char ch[2]={ascii::next(next),0};
+  if(c=='\t')ch[0]=' ';
   int w=width(ch,Nav);
   if(x+w>170)break;
-  if(ch[0]==' '){word=len;split=src;wordWidth=x;}
-  x+=w;out[len++]=ch[0];
-  ++src;while((uint8_t(*src)&0xc0)==0x80)++src;
+  if(c==' '||c=='\t'){word=len;split=src;wordWidth=x;}
+  x+=w;src=next;
+  if(ch[0])out[len++]=ch[0];
  }
  if(*src=='\r'||*src=='\n'){
   if(*src++=='\r'&&*src=='\n')++src;
@@ -1917,7 +1919,8 @@ static void stamp(int x,int y,const char* title,const char* sub,const char* when
   s.text(x+39,y,"Add by username",Nav,body);
   return;
  }
- char letter[]={char((*title>='a'&&*title<='z')?*title-32:*title),0};
+ char letter[]={ascii::first(title),0};
+ if(*letter>='a'&&*letter<='z')*letter-=32;
  s.text(cx,y,letter,Bold,s.accent,18,1);
  const int badgeWidth=count>1?28:count?17:0;
  int text=(*when?122:185)-badgeWidth;
