@@ -903,7 +903,7 @@ static void routeMessage(){
   if(now-trip.at>5000){trip={};dirty=true;toast("Cannot open Messages");}
   return;
  }
- const auto target=trip;trip={};dirty=true;
+ const auto target=trip;dirty=true;
  if(depth>=12&&page.p!=Messages)home();
  if(page.p==Home){
   page.selected=homeIndex=target.tile;
@@ -912,8 +912,10 @@ static void routeMessage(){
  auto* contact=target.peer?comm50::person(target.peer):nullptr;
  const bool request=target.request&&contact&&contact->relation==comm50::Pending;
  const bool valid=!target.request&&contact&&contact->relation==comm50::Approved;
- comm50::dispatch(Messages,request?comm50::RequestView:valid?comm50::Conversation:comm50::List,
+ const bool reached=comm50::dispatch(Messages,request?comm50::RequestView:valid?comm50::Conversation:comm50::List,
                   (valid||request)?target.peer:0);
+ trip={};
+ if(!reached)return;
  if(request&&comm50::app(page.p)&&comm50::root->ui&&comm50::view().screen==comm50::RequestView){
   if(auto p=comm50::person(target.peer)){p->request=0;comm50::changed(p);}
  }else if(target.request&&!request)toast("Request no longer available");
@@ -1282,7 +1284,7 @@ void onKey(int k){
   if(k==LEFT||k==RIGHT){
    oldRow=page.selected;page.selected=(page.selected+(k==RIGHT?1:num-1))%num;lastSlide=now;
   }else if(page.selected<2)setting(k==UP?1:-1);
-  else if(page.selected==2){radios::setWifi(k==UP);}
+  else if(page.selected==2){radios::manualWifi(k==UP);}
   else radios::setBle(k==UP);
   return;
  }
@@ -1458,7 +1460,7 @@ void paint(){
   return;
  }
  const char* heading=afterIO::showing()?title(afterIO::action):
-     (page.p==Terminal&&PShell::editing())?"Nano":comm50::air914::active()?"LoRa":title(page.p);
+     (page.p==Terminal&&PShell::editing())?"Nano":comm50::air914::foreground()?"LoRa":title(page.p);
  if(page.p==Search){snprintf(t,sizeof t,"Find  %s",edit);heading=t;}
 
  if(page.p==System){drawSystem();c.box(0,0,240,23,c.bg);}
@@ -2344,7 +2346,7 @@ void iteration(){
    else if(access50::active()&&page.p!=Welcome&&!audio::alarming())access50::draw();
    else if(resetRequired&&page.p!=Clear&&page.p!=Welcome){
     auto& c=scene;c.begin(profile.theme,profile.accent,profile.face);
-    c.text(120,22,"PocketOS 1.0 Beta 2",Nav,c.accent,216,1);
+    c.text(120,22,"PocketOS 1.0 Beta 2.1",Nav,c.accent,216,1);
     c.text(120,48,"Factory reset required",Bold,c.fg,225,1);
     c.text(120,73,"Your Messages & Phone ID stays.",Mini,c.muted,222,1);
     c.text(120,87,"Other local data will be erased.",Mini,c.muted,222,1);

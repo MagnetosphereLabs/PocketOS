@@ -29,7 +29,7 @@ void drawOverview(int x,int y){
   c.text(x+pos+w/2,y+top+22,value,!regular&&width(value,Nav)<=w-6?Nav:Mini,ink,w-6,1);
  };
 
- static constexpr char model[]="Cardputer-ADV\0" "1.0.0.2\0" "V1.0 Beta";
+ static constexpr char model[]="Cardputer-ADV\0" "1.0.2.1\0" "1.0 Beta 2.1";
  c.brand(x+9,y);
  c.text(x+51,y+10,"PocketOS",Bold,c.fg,112);
 
@@ -44,8 +44,8 @@ void drawOverview(int x,int y){
  }
  c.text(x+51,y+26,subtitle,Mini,c.muted,108);
  Color chip=mix(c.bg,c.accent,2);
- c.surface(x+162,y+6,63,23,11,chip,chip,mix(c.bg,c.accent,5));
- c.text(x+193,y+18,model+sizeof("Cardputer-ADV")+sizeof("1.0.0.2"),Mini,c.accent,54,1);
+ c.surface(x+148,y+6,77,23,11,chip,chip,mix(c.bg,c.accent,5));
+ c.text(x+186,y+18,model+sizeof("Cardputer-ADV")+sizeof("1.0.2.1"),Mini,c.accent,72,1);
  snprintf(t,sizeof t,"2 x %u MHz",getCpuFrequencyMhz());
  metric(7,75,"Processor",t,c.fg,true);
  snprintf(t,sizeof t,"%.1f C",s.tempC);

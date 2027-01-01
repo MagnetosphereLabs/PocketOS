@@ -4,6 +4,8 @@ namespace comm50 {
 using namespace PShell;
 using V=voice50::Mode;
 namespace air914 {
+bool running(); bool sending(); bool foreground(); bool backgroundPaused();
+unsigned unread(); bool leaveView(); void hide();
 bool listening(); bool active(); bool launch(); bool socialSearch(); bool advertKey();
 void open(); void close(); void draw(); void tick(bool paused);
 bool text(); bool back(); void key(int);
@@ -53,6 +55,15 @@ struct Outbox {uint8_t count,clears;uint16_t stamp;Packet rows[OutLimit];};
 static_assert(OutLimit<=8&&sizeof(Packet)==492&&sizeof(Outbox)==3448,"Preserve the 0.6.8 outbox layout");
 static_assert(sizeof(Leaf)<4000&&sizeof(Posts)<4000&&sizeof(Outbox)<4000,"Bound a transfer to one cluster");
 struct Draft {char body[481];};
+struct PendingText {
+ uint32_t owner,scope,peer,local,due;
+ uint8_t failures;
+};
+struct Accepted {
+ uint32_t peer,id,local,at;
+ net50::Op op;
+ uint8_t failures;
+};
 
 template<int N> struct Fragment {
  uint16_t rows,first;
@@ -89,6 +100,7 @@ struct View {
  uint8_t taps;
  bool keyRepeat,composeAtEnd,listMotion;
  int16_t topFrom,focusFrom;
+ PendingText submit;
 };
 static_assert(sizeof(View)<=4000,"Conversation fits in one pager allocation");
 namespace server915 {
@@ -146,6 +158,10 @@ struct Resident {
  native04::Block<View> view{native04::Comms};
  native04::Block<Posts> posts{native04::Comms};
  uint32_t owner=0,postPeer=0,flight=0,sentAt=0,retryAt=0,drawAt=0,saveAt=0,chirpAt=0,limit=0,lastIO=0;
+ Accepted accepted{};
+ bool seenOnline=false;
+ uint32_t socialAnchor=0;
+ uint32_t wantSocial=0;
  int postPage=-1;
  bool pinned=false,loaded=false,waiting=false,locked=false,indexed=false,more=false,online=false,mailReminder=false;
  bool ui=false,receipt=false,failed=false,deferred=false,parkedCall=false,readsPending=false;
@@ -321,6 +337,7 @@ bool pin(){
  if(!root->indexed){
   root->owner=net50::self();
   if(!root->owner)return false;
+  root->accepted={};root->seenOnline=false;
   if(!load(info(),'H',0,0,true))return false;
   if(info().pages>Pages||info().nlog>RecentLimit||(info().owner&&info().owner!=root->owner))return false;
 
@@ -460,6 +477,7 @@ static void checkInvite(View& v,bool hidden){
 }
 void screen(Screen to,int row=0){
  auto& v=view();
+ v.submit={};
  if(v.screen==Invite){hideInvite(v);memset(v.input,0,sizeof v.input);}
  if(v.screen==Username)memset(v.invite,0,sizeof v.invite);
  v.previous=v.screen;v.screen=to;v.row=row;v.scroll=v.wrap=v.option=v.pos=0;v.at=now;
@@ -495,11 +513,12 @@ static bool saveDraft(View& v){
  copy(d.body,sizeof d.body,v.input);
  return save(d,'D',v.peer);
 }
-void draft(View& v){
+bool draft(View& v){
  if(v.changed&&v.screen==Conversation){
   if(saveDraft(v)){v.changed=false;v.storedDraft=*v.input!=0;}
-  else toast("Cannot save draft");
+  else{toast("Cannot save draft");return false;}
  }
+ return true;
 }
 void openThread(Person& p){
  auto& v=view();
@@ -516,9 +535,11 @@ void openThread(Person& p){
  }
 }
 void close(){
+ if(root){root->wantSocial=0;root->socialAnchor=0;}
  if(air914::active()){air914::close();return;}
+ if(air914::running())air914::close();
  if(!root||!root->ui)return;
- auto& v=view();draft(v);
+ auto& v=view();v.submit={};draft(v);
  if(depth&&history[depth-1].p==page.p){
   auto& trail=root->trail[depth-1];
   trail={page.p,v.screen,v.peer,v.row,v.scroll,v.wrap,v.pos,v.mailList};
@@ -534,6 +555,23 @@ static void inviteForm(){
  root->route=List;root->routePeer=0;
  view().peer=view().download=0;
  screen(root->limit&&int32_t(root->limit-now)>0?RateLimit:Invite);
+}
+static void buildSocialList(View&);
+static void openSocial(){
+ if(!root||!root->ui||page.p!=Messages||!air914::active()||root->call.stage)return;
+ if(!root->wantSocial&&!air914::leaveView())return;
+ if(!ready()){
+  native04::pressure(sizeof(Leaf)+8192);
+  root->wantSocial=(millis()+160u)|1u;
+  dirty=true;return;
+ }
+ root->wantSocial=0;
+ air914::hide();
+ auto& v=view();
+ memset(&v,0,sizeof v);
+ root->deferred=false;root->route=List;root->routePeer=0;
+ if(!net50::registered())inviteForm();
+ else {screen(List);buildSocialList(v);}
 }
 void open(){
  if(!init())return;
@@ -552,7 +590,7 @@ void open(){
  }
  auto to=root->route;root->route=List;
  v.peer=root->routePeer;root->routePeer=0;
- if(to==List&&depth<12&&root->trail[depth].origin==page.p){
+ if(to==List&&!messageTrip.pending&&depth<12&&root->trail[depth].origin==page.p){
   const auto trail=root->trail[depth];root->trail[depth]={};
   auto restore=person(trail.peer);
   if(trail.screen==Conversation&&restore&&restore->relation==Approved){
@@ -583,10 +621,27 @@ bool online(){
  toast(!wifiOn?"Turn on Wi-Fi":!linked?"Wi-Fi disconnected":"Connecting to service");
  return false;
 }
-void dispatch(Page app,Screen to,uint32_t peer){
+bool dispatch(Page app,Screen to,uint32_t peer){
+ if(page.p==Messages&&app==Messages&&(to!=List||messageTrip.pending)){
+  if(air914::active()){
+   if(!air914::leaveView())return false;
+   air914::hide();
+  }else if(root->ui){
+   auto& v=view();
+   if(v.screen==Conversation){
+    if(to==Conversation&&v.peer==peer)return true;
+    v.submit={};
+    if(!draft(v))return false;
+   }
+   if(v.screen==Record||v.screen==Review||v.busy)return false;
+   if(voice50::mode()==V::Play||v.screen==SoundPick)voice50::stop();
+  }
+  root->wantSocial=0;
+  root->route=to;root->routePeer=peer;open();return true;
+ }
  root->route=to;root->routePeer=peer;
- if(page.p==app){close();open();return;}
- openPage(app,false);
+ if(page.p==app){close();open();return true;}
+ openPage(app,false);return page.p==app;
 }
 void stopSound(){
  if(voice50::active())voice50::stop();
@@ -599,22 +654,33 @@ void play(V mode,int sound){
  if(sound>=0&&sound<3&&level)voice50::start(mode,0,level,sound);
 }
 void pump();
-bool enqueue(View& v,net50::Op op){
+static bool queueBusy(View& v,uint32_t local){
+ if(!local){toast("Cannot save outbox");return false;}
+ auto& t=v.submit;
+ native04::pressure(sizeof(Outbox)+8192);
+ if(++t.failures>=5){
+  t={};toast("Not saved. Enter to retry");
+ }else t.due=millis()+(125u<<(t.failures-1));
+ dirty=true;
+ return false;
+}
+bool enqueue(View& v,net50::Op op,uint32_t local=0){
  auto p=person(v.peer);
- if(!p||p->relation!=Approved){toast("Contact unavailable");return false;}
- if(!root->out.ready()){toast("Try again");return false;}
+ if(!p||p->relation!=Approved){v.submit={};toast("Contact unavailable");return false;}
+ if(!root->out.ready())return queueBusy(v,local);
  auto& q=*root->out.get();
- if(q.count>=OutLimit){toast("Outbox full. Connect Wi-Fi");return false;}
+ if(q.count>=OutLimit){v.submit={};toast("Outbox full");return false;}
  auto& m=q.rows[q.count++];
- m.peer=v.peer;m.local=op==net50::Text?unique():v.media;m.op=op;
+ m.peer=v.peer;m.local=op==net50::Text?(local?local:unique()):v.media;m.op=op;
  if(op==net50::Text)copy(m.body,sizeof m.body,v.input);
  else snprintf(m.body,sizeof m.body,"%d",v.seconds);
  const auto prior=q.clears;
  q.stamp=DraftStamp;
  if(op==net50::Text&&v.storedDraft)q.clears|=1u<<(q.count-1);
- if(!save(q,'Q')){q.clears=prior;m={};--q.count;toast("Cannot save outbox");return false;}
+ if(!save(q,'Q')){q.clears=prior;m={};--q.count;return queueBusy(v,local);}
  root->more=true;
  if(op==net50::Text){
+  v.submit={};dirty=true;
   v.pos=0;v.input[0]=0;v.changed=v.storedDraft=false;
 
   if(q.count==1)pump();
@@ -623,6 +689,25 @@ bool enqueue(View& v,net50::Op op){
  root->cue.sending();
  if(!net50::connected())toast("Queued until online");
  return true;
+}
+
+static bool savingBusy(){
+ return root->shot.phase.load()==1||storage::busy()||native04::busy();
+}
+static void submitText(View& v,bool retry=false){
+ auto& t=v.submit;
+ if(!retry){
+  if(t.local||!*v.input)return;
+  t={root->owner,hosts915::scope(),v.peer,unique(),now,0};
+  dirty=true;
+ }
+ if(!t.local)return;
+ if(!*v.input||v.peer!=t.peer||root->owner!=t.owner||net50::self()!=t.owner||hosts915::scope()!=t.scope){
+  t={};dirty=true;return;
+ }
+ if(!root->pinned||root->shot.phase.load()==1)return;
+ if(t.failures&&(int32_t(now-t.due)<0||savingBusy()))return;
+ if(enqueue(v,net50::Text,t.local)&&v.composeAtEnd&&(v.scroll||v.wrap))++v.scroll;
 }
 
 static bool retirePacket(Outbox& q,unsigned i,bool cancelled){
@@ -645,13 +730,13 @@ static bool retirePacket(Outbox& q,unsigned i,bool cancelled){
 static void queueUpdated(Outbox& q){
  root->more=q.count;
  if(!root->more)root->out.reset();
- if(root->ui)view().shown=0;
+ if(root->ui&&!air914::active())view().shown=0;
  dirty=true;
 }
 static void cancelQueued(uint32_t peer){
  if(!root->more)return;
  auto& q=*root->out.get();
- if(q.count&&q.rows[0].peer==peer){root->flight=0;root->retryAt=0;}
+ if(q.count&&q.rows[0].peer==peer){root->flight=0;root->retryAt=0;root->accepted={};}
  unsigned before=q.count;
  for(unsigned i=q.count;i;--i){
   if(q.rows[i-1].peer==peer&&!retirePacket(q,i-1,true)){
@@ -663,38 +748,53 @@ static void cancelQueued(uint32_t peer){
  if(q.count!=before)queueUpdated(q);
 }
 void pump(){
- if(!root->pinned||!net50::connected()||!root->more||root->call.stage||(root->retryAt&&int32_t(now-root->retryAt)<0))return;
+ if(!root->pinned||!net50::connected()||!root->more||root->call.stage||root->accepted.local||(root->retryAt&&int32_t(now-root->retryAt)<0))return;
  if(root->flight&&now-root->sentAt<70000)return;
  auto& q=*root->out.get();if(!q.count)return;
  auto& m=q.rows[0];
 
  auto p=person(m.peer);
  if(!p||p->relation!=Approved){cancelQueued(m.peer);return;}
- if(command(m.op,m.peer,0,m.local,"",m.body)){root->flight=m.local;root->sentAt=now;}
+ if(command(m.op,m.peer,0,m.local,"",m.body)){root->flight=m.local;root->sentAt=now;dirty=true;}
  else root->retryAt=now+600;
+}
+static bool finalizePacket(Outbox& q,Packet& m,const Accepted& e){
+ if(auto p=person(m.peer)){
+  if(m.op==net50::Voicemail)recordLog(p->id,e.id,e.at,m.local,atoi(m.body),LeftMail,false);
+  else if(e.id>p->sentThrough){
+   Post post{e.id,e.at?e.at:utc(),m.op==net50::Voice?m.local:0,uint8_t(m.op==net50::Voice),1,{}};
+   copy(post.body,sizeof post.body,m.body);
+   if(!append(*p,post))return false;
+  }
+ }
+ return retirePacket(q,0,false);
+}
+static void finishAccepted(){
+ auto& e=root->accepted;
+ if(!root->more){e={};return;}
+ auto& q=*root->out.get();auto& m=q.rows[0];
+ if(!q.count||e.local!=m.local||e.peer!=m.peer||e.op!=m.op){e={};return;}
+ if(!finalizePacket(q,m,e)){
+  if(!e.failures){dirty=true;if(root->ui&&!air914::active())view().shown=0;}
+  if(e.failures<7)++e.failures;
+  if(e.failures==5&&!root->locked)toast("Sent. Retrying storage");
+  native04::pressure(sizeof(Outbox)+8192);
+  root->retryAt=millis()+(250u<<(e.failures-1));return;
+ }
+ e={};root->retryAt=0;queueUpdated(q);
 }
 void sent(const net50::Event& e){
  if(!root->more)return;
- auto& q=*root->out.get();
- if(!q.count)return;
- auto& m=q.rows[0];
- if(m.local!=e.local||m.peer!=e.peer)return;
+ auto& q=*root->out.get();if(!q.count)return;
+ const auto& m=q.rows[0];
+ if(m.local!=e.local||m.peer!=e.peer||m.op!=e.op)return;
  root->flight=0;root->retryAt=0;
- if(auto p=person(m.peer)){
-  if(m.op==net50::Voicemail)recordLog(p->id,e.id,e.time,m.local,atoi(m.body),LeftMail,false);
-  else if(e.id>p->sentThrough){
-   Post post{e.id,e.time?e.time:utc(),m.op==net50::Voice?m.local:0,uint8_t(m.op==net50::Voice),1,{}};
-   copy(post.body,sizeof post.body,m.body);
-   if(!append(*p,post)){toast("Storage busy. Retrying");root->retryAt=now+6000;return;}
-  }
- }
- if(!retirePacket(q,0,false)){
-  toast("Cannot save outbox");root->retryAt=now+6000;return;
- }
- queueUpdated(q);
+ root->accepted={e.peer,e.id,e.local,e.time,e.op,0};
+ finishAccepted();
 }
 
 void stageCall(){
+ if(air914::running())air914::tick(true);
  if(root->ui&&!view().busy){
   if(view().screen==Invite)hideInvite(view());
   root->ui=false;root->parkedCall=true;root->view.park();
@@ -793,7 +893,7 @@ void overlayKey(int k){
  dirty=true;
 }
 void presentMissed(uint32_t id,uint32_t peer){
- if(quietMode()||air914::listening())return;
+ if(quietMode())return;
  if(root->call.stage&&root->call.stage!=Replay)return;
  auto p=person(peer);
  auto& c=root->call;c={};c.stage=Replay;c.id=id;c.peer=peer;c.since=now;
@@ -809,7 +909,7 @@ void receiveCall(const net50::Event& e){
    command(net50::End,e.peer,e.id);return;
   }
 
-  if(quietMode()||air914::listening()){
+  if(quietMode()){
    command(net50::End,e.peer,e.id);
    for(int i=0;i<info().nlog;++i){
     const auto& l=info().log[i];if(l.peer==e.peer&&l.id==e.id&&l.type<Mailbox)return;
@@ -842,7 +942,8 @@ void receiveCall(const net50::Event& e){
 }
 void beginRecording(View& v,bool mail){
  if(!voice50::present()){toast("Insert a microSD card");return;}
- draft(v);stopSound();
+ if(!draft(v))return;
+ stopSound();
  uint32_t id=unique();
  if(!voice50::start(V::Record,id,profile.volume)){toast("Microphone unavailable");return;}
  screen(Record);v.mail=mail;v.media=id;v.seconds=0;
@@ -1008,7 +1109,7 @@ static void detach(uint32_t peer){
  }
  if(bannerRequest==peer){unreadNotice.clear();bannerRequest=0;}
  contacts::refreshProfiles=true;
- if(root->ui&&app(page.p)&&view().peer==peer){
+ if(root->ui&&app(page.p)&&!air914::active()&&view().peer==peer){
   auto& v=view();
   switch(v.screen){
    case Record:case Review:stopSound();voice50::remove(v.media);break;
@@ -1078,7 +1179,7 @@ void networkEvent(const net50::Event& e){
    toast(net50::supportsBlocks()?"No repeat requests for 7 days":"Request declined");
   detach(e.peer);break;
  case net50::TypingPulse:{
-  if(root->locked||blank||!inThread()||v->peer!=e.peer||c.stage)return;
+  if(!v||root->locked||blank||!inThread()||v->peer!=e.peer||c.stage)return;
   auto p=person(e.peer);
   if(!p||p->relation!=Approved)return;
   root->typing.other=e.id?e.peer:0;root->typing.seenAt=now;dirty=true;break;
@@ -1215,7 +1316,10 @@ void contactsLink(uint32_t peer){
  root->linkPeer=peer;root->reportPeer=now;screen(List);openPage(Contacts,false);
 }
 bool back(){
- if(air914::active())return air914::back();
+ if(air914::active()){
+  if(root&&root->wantSocial){root->wantSocial=0;dirty=true;return true;}
+  return air914::back();
+ }
  if(!root||!root->ui)return false;
  auto& v=view();
  if(v.screen==Servers)return server915::back(v);
@@ -1227,7 +1331,9 @@ bool back(){
  if(v.busy){v.busy=false;v.download=0;}
  if(voice50::mode()==V::Play||voice50::mode()==V::Ring||voice50::mode()==V::Chirp)stopSound();
  switch(v.screen){
- case List:case Invite:case RateLimit:return false;
+ case List:case Invite:case RateLimit:
+  if(air914::sending()){toast("LoRa is still sending");return true;}
+  return false;
  case Username:screen(Invite);break;
  case Record:case Review:
   stopSound();voice50::remove(v.media);
@@ -1235,7 +1341,7 @@ bool back(){
   break;
  case Conversation:
   if(v.mic||v.scroll||v.wrap){v.taps=0;v.composeAtEnd=v.mic=false;v.toEnd=false;v.pendingStep=v.slide=v.scroll=v.wrap=0;v.firstRead=now+200;}
-  else{draft(v);screen(List);}
+  else{v.submit={};if(draft(v))screen(List);}
   break;
  case FoundUser:screen(FindUser);break;
  case FindUser:
@@ -1262,7 +1368,7 @@ void typeKey(View& v,int k,unsigned cap){
   memmove(v.input+i+1,v.input+i,len-i+1);v.input[i]=char(k);v.pos++;
   if(v.screen==Invite&&!v.showInvite)v.peekInvite=true;
  }else return;
- v.changed=true;v.touched=now;
+ v.submit={};v.changed=true;v.touched=now;
 }
 bool setupKey(View& v,int k){
  if(v.busy)return true;
@@ -1294,12 +1400,15 @@ bool setupKey(View& v,int k){
 }
 uint32_t personOrder(const Person& p){return p.at;}
 constexpr uint32_t CallRef=0x80000000u;
+static bool networkList(const View& v){
+ return page.p==Messages&&v.screen==List&&cap914::radio();
+}
 void buildRows(View& v){
  v.n=0;
  if(!root->pinned)return;
  auto& b=info();
  const bool picker=v.screen==Address;
- if(picker)v.order[v.n++]=0;
+ if(picker||networkList(v))v.order[v.n++]=0;
  if((page.p==Phone||page.p==Inbox)&&!picker){
   for(unsigned i=0;i<b.nlog;i++){
    const auto& l=b.log[i];
@@ -1322,11 +1431,16 @@ void buildRows(View& v){
  }
  v.row=std::clamp(v.row,0,std::max(0,int(v.n)-1));
 }
+static void buildSocialList(View& v){
+ buildRows(v);
+ if(root->socialAnchor)
+  for(int i=1;i<v.n;i++)if(v.order[i]==root->socialAnchor){v.row=i;break;}
+}
 void chooseRow(View& v){
  buildRows(v);
  if(!v.n){if(page.p!=Inbox)screen(Address);return;}
  auto ref=v.order[v.row];
- if(!ref){screen(FindUser);return;}
+ if(!ref){screen(networkList(v)?Address:FindUser);return;}
  if(ref&CallRef){
   auto i=ref&~CallRef;auto& log=info().log[i];
   v.peer=log.peer;v.logID=log.id;
@@ -1367,6 +1481,10 @@ static ListPose listPose(const View& v){
 void listKey(View& v,int k){
 
  buildRows(v);
+ if(k==9&&networkList(v)){
+  root->socialAnchor=v.n?v.order[v.row]:0;
+  air914::open();return;
+ }
  if(k==13&&(v.previous==RequestView||v.previous==BlockConfirm)&&now-v.at<300){
 
   auto target=page.p==Messages&&v.n?person(v.order[v.row]):nullptr;
@@ -1409,11 +1527,16 @@ void listKey(View& v,int k){
  else if(k=='s'||k=='S'){screen(SoundPick);v.option=page.p==Phone?info().ring:info().chirp;}
  else if(page.p==Phone&&(k==LEFT||k==RIGHT)){v.mailList=!v.mailList;v.listMotion=false;v.row=0;v.at=now;}
 }
+static bool visiblePacket(const Packet& m,const Person& p){
+ if(m.peer!=p.id||m.op==net50::Voicemail)return false;
+ auto& e=root->accepted;
+ return m.local!=e.local||e.id>p.sentThrough;
+}
 int queued(Person& p){
  if(!root->more)return 0;
  int n=0;
  auto& q=*root->out.get();
- for(int i=0;i<q.count;i++)if(q.rows[i].peer==p.id&&q.rows[i].op!=net50::Voicemail)n++;
+ for(int i=0;i<q.count;i++)if(visiblePacket(q.rows[i],p))n++;
  return n;
 }
 
@@ -1469,7 +1592,7 @@ static bool loadPost(Post& dst,Person& p,uint32_t mark){
   int i=0;
   for(int j=0;j<q.count;j++){
    auto& packet=q.rows[j];
-   if(packet.peer!=p.id||packet.op==net50::Voicemail||++i!=int(mark-p.next))continue;
+   if(!visiblePacket(packet,p)||++i!=int(mark-p.next))continue;
    dst={};dst.audio=packet.op==net50::Voice;dst.own=1;dst.local=packet.local;
    copy(dst.body,sizeof dst.body,packet.body);return true;
   }
@@ -1643,7 +1766,7 @@ void conversationKey(View& v,int k){
  }
  if(v.composeAtEnd&&k==13&&v.input[0]){
 
-  if(enqueue(v,net50::Text)&&(v.scroll||v.wrap))++v.scroll;
+  submitText(v);
   return;
  }
  if(voice50::mode()==V::Play){
@@ -1662,8 +1785,8 @@ void conversationKey(View& v,int k){
   else if(k==13)beginRecording(v,false);
   return;
  }
- if(k==LEFT&&v.pos==0){v.mic=true;return;}
- if(k==13){if(v.input[0])enqueue(v,net50::Text);return;}
+ if(k==LEFT&&v.pos==0){v.submit={};v.mic=true;return;}
+ if(k==13){if(v.input[0])submitText(v);return;}
  typeKey(v,k,480);
 }
 
@@ -1678,7 +1801,7 @@ static int requestFocus(const View& v){
  return x;
 }
 void key(int k){
- if(air914::active()){air914::key(k);return;}
+ if(air914::active()){if(!root->wantSocial)air914::key(k);return;}
  if(!root||!root->ui)return;
  auto& v=view();bool enter=k==13;
  if(v.screen==Invite){
@@ -1765,7 +1888,12 @@ void key(int k){
 void tick(bool locked,bool busyFrame=false,bool deferChime=false){
  if(root&&root->ui&&view().screen==Invite)checkInvite(view(),locked||blank||root->call.stage);
  if(hostBusy()){tickHost915();return;}
- if(air914::active())air914::tick(!root->ui||root->call.stage||messageTrip.pending);
+ if(air914::running()){
+  const bool hold=!root->ui||root->call.stage||
+      (!air914::sending()&&(messageTrip.pending||(!air914::foreground()&&blank)));
+  air914::tick(hold);
+  if(!hold&&root->wantSocial&&int32_t(now-root->wantSocial)>=0)openSocial();
+ }
  if(!vault50::key()||!storage::ready())return;
  if(!root&&!net50::self()&&!net50::pending())return;
  if(!init())return;
@@ -1773,11 +1901,15 @@ void tick(bool locked,bool busyFrame=false,bool deferChime=false){
  const bool resumeReads=root->readsPending&&net50::connected()&&
      (!root->online||!root->lastIO||now-root->lastIO>=12000);
  if(net50::self()&&(!root->loaded||(net50::pending()&&!net50::hintsOnly())||page.p==Contacts||resumeReads||
-     (root->more&&net50::connected()&&int32_t(now-root->retryAt)>=0))&&!pin())return;
+     (root->more&&(root->accepted.local||net50::connected())&&
+      (!root->retryAt||int32_t(now-root->retryAt)>=0)))&&!pin())return;
  if(root->linkPeer&&page.p!=Contacts&&!contacts::busy()&&root->reportPeer&&now-root->reportPeer>5000)root->linkPeer=0;
  if(page.p==Contacts)root->reportPeer=now;
- if(!root->online&&net50::connected())root->lastIO=0;
- root->online=net50::connected();
+ const bool onlineNow=net50::connected();
+ if(root->online!=onlineNow)dirty=true;
+ if(!root->online&&onlineNow)root->lastIO=0;
+ root->online=onlineNow;
+ if(onlineNow)root->seenOnline=true;
 
  if(net50::pending()&&!root->receipt&&!root->shot.phase.load()){
   auto& budget=PocketScheduler::linkBudget;
@@ -1842,7 +1974,8 @@ void tick(bool locked,bool busyFrame=false,bool deferChime=false){
   if(v.screen==SoundPick&&v.touched&&now-v.touched>=3500){stopSound();v.touched=0;}
   if(v.screen==Conversation&&!locked&&!c.stage&&!blank&&!messageTrip.pending){
    auto p=person(v.peer);
-   if(v.changed&&now-v.touched>1800){draft(v);v.touched=now;}
+   if(v.submit.local)submitText(v,true);
+   else if(v.changed&&now-v.touched>1800){draft(v);v.touched=now;}
    if(p&&p->unread&&!v.scroll&&!v.wrap&&int32_t(now-v.firstRead)>=0){
     p->unread=0;p->readPending=p->read=p->received;changed(p);root->lastIO=0;
    }
@@ -1870,7 +2003,10 @@ void tick(bool locked,bool busyFrame=false,bool deferChime=false){
   if(c.stage||(here&&(now-view().at<230||view().busy||(root->flight&&view().queued)||(view().screen==Servers&&hostBusy())||view().screen==Record||view().screen==RateLimit||voice50::active())))dirty=true;
   root->drawAt=now;
  }
- if(root->flight&&(!net50::connected()||now-root->sentAt>70000))root->flight=0;
+ if(root->flight&&(!net50::connected()||now-root->sentAt>70000)){root->flight=0;dirty=true;}
+ if(root->accepted.local&&root->pinned&&!c.stage&&int32_t(now-root->retryAt)>=0&&
+    !savingBusy()&&(root->shot.bit||!root->shot.phase.load()))
+  finishAccepted();
  if(root->pinned&&!c.stage&&net50::connected()){
   pump();
   if(!root->lastIO||now-root->lastIO>=12000){
@@ -1900,7 +2036,7 @@ void tick(bool locked,bool busyFrame=false,bool deferChime=false){
     (!scansMayWait&&storage::busy())||(deferChime&&alert),
     transferring||root->flight||(root->more&&net50::connected()));
  if(enrolled&&!root->restore.done)restoreStep();
- if(!here&&page.p!=Contacts&&!c.stage&&!net50::pending()&&!root->deferred&&!root->restore.peer)parkIndex();
+ if(!here&&!root->parkedCall&&page.p!=Contacts&&!c.stage&&!net50::pending()&&!root->deferred&&!root->restore.peer)parkIndex();
 }
 
 static int glide(uint32_t t){
@@ -1944,7 +2080,7 @@ static void stamp(int x,int y,const char* title,const char* sub,const char* when
  if(!title){
 
   s.box(cx-6,y-1,13,3,s.accent,1);s.box(cx-1,y-6,3,13,s.accent,1);
-  s.text(x+39,y,"Add by username",Nav,body);
+  s.text(x+39,y,*sub?sub:"Add by username",Nav,body);
   return;
  }
  char letter[]={displaytext::initial(title),0};
@@ -2007,7 +2143,7 @@ static void listView(View& v){
   auto ref=v.order[j];
   int sel=toggle?0:std::max(0,15-(std::abs(j*pitch-pose.focus)*15+pitch/2)/pitch);
   char time[18]{};
-  if(!ref){stamp(x,y,nullptr,"","",sel,0);continue;}
+  if(!ref){stamp(x,y,nullptr,networkList(v)?"New Conversation":"","",sel,0);continue;}
   if(ref&CallRef){
    auto& l=info().log[ref&~CallRef];auto p=person(l.peer);
    clockText(time,l.at);
@@ -2034,7 +2170,12 @@ static void listView(View& v){
  }
  if(picker)s.hint("Enter = Select    P = Profile");
  else if(inbox)s.hint(toggle?"Enter = Toggle    Esc = Back":"Enter = Open    Esc = Back");
- else s.hint("N = New   S = Sound   P = Profile");
+ else if(networkList(v)){
+  if(air914::backgroundPaused())s.hint("Tab = Networks    LoRa paused");
+  else if(auto n=air914::unread()){
+   char hint[42];snprintf(hint,sizeof hint,"Tab = Networks    LoRa (%u)",std::min(n,99u));s.hint(hint);
+  }else s.hint("Tab Networks   S Sound   P Profile");
+ }else s.hint("N = New   S = Sound   P = Profile");
 }
 static void spinner(int x,int y){
  auto& s=scene;
@@ -2167,13 +2308,18 @@ static void messageCard(View& v,Person& p){
  }
  contacts::fit(11+x,9,p.name(),Nav,s.fg,138);
  char when[18];clockText(when,f.at);
- s.text(229,9,!net50::connected()?"Offline":when,Mini,s.muted,80,2);
+ const bool online=net50::connected();
+ const char* link=!wifiOn||!linked?"Offline":root->seenOnline?"Reconnecting":"Connecting";
+ s.text(229,9,v.submit.local?"Saving...":online?when:link,Mini,s.muted,80,2);
  if(!v.ordinal)center(54,"Start a conversation",Body,s.muted);
  else{
-  const char* footer=v.queued?(net50::connected()?"Sending...":"Waiting for Wi-Fi"):f.own?(f.id<=p.seen?"Read":f.id<=p.delivered?"Delivered":"Sent"):"";
+  const bool sending=v.queued&&online&&root->flight==f.local;
+  const char* footer=v.queued?(root->accepted.local==f.local?"Sent":sending?"Sending...":online?"Queued":
+    !wifiOn?"Wi-Fi off":!linked?"Waiting for Wi-Fi":"Queued"):
+    f.own?(f.id<=p.seen?"Read":f.id<=p.delivered?"Delivered":"Sent"):"";
   s.text(227,97,footer,Mini,s.muted,120,2);
   if(v.busy&&v.download)transferBar(123,96,49,v.media);
-  else if(v.queued&&net50::connected()){
+  else if(sending){
    if(f.audio)transferBar(123,96,49,f.local);
    else s.box(145+(profile.full?int((now/17)%37):0),95,9,2,s.accent,1);
   }
@@ -2277,7 +2423,11 @@ static void recording(View& v){
 #include "RadioChat914.inc"
 #include "ServerView915.inc"
 void draw(){
- if(air914::active()){air914::draw();return;}
+ if(air914::active()){
+  if(root->wantSocial){center(64,"Opening Messages",Bold,scene.fg);scene.hint("Esc = Cancel");}
+  else air914::draw();
+  return;
+ }
  auto& s=scene;
  if(!root||!root->ui){spinner(120,76);return;}
  auto& v=view();if(server915::draw(v))return;

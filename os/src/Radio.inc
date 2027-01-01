@@ -40,6 +40,8 @@ struct Request {
 } wifi,ble,find,joinReq,pairReq;
 bool silentRejoin=false,resuming=false,reconnect=false,reconnectOnly=false,manual=false;
 bool pairMouse=false;
+static bool stopping=false;
+static uint32_t mousePairAt=0;
 Page pairPage=Home;
 enum class MouseRetry : uint8_t { Off, Armed, Waiting };
 static MouseRetry mouseRetry=MouseRetry::Off;
@@ -68,8 +70,8 @@ static void restoreMouseWifi(){
 }
 char pass[65]{},targetSSID[33]{};
 void clearPass(){for(volatile auto& b:pass)b=0;targetSSID[0]=0;}
-bool pending(){return wifi.active||ble.active||find.active||joinReq.active||pairReq.active;}
-bool wifiWanted(){return wifi.active||wifiOn;}
+bool pending(){return stopping||wifi.active||ble.active||find.active||joinReq.active||pairReq.active;}
+bool wifiWanted(){return !stopping&&(wifi.active||wifiOn);}
 bool bleWanted(){return ble.active||keyhost::bleOn();}
 void resetActions(){
  manual=false;find.clear();joinReq.clear();clearPass();
@@ -85,6 +87,9 @@ template<class Run,class Cancel> void attempt(Request& task,Kind op,Run run,Canc
  task.next=tick+40;
  auto goal=goals[op];auto& log=history[op];
  const uint32_t waited=tick-task.since;
+ const bool mousePair=op==Pair&&pairMouse;
+ if(mousePair&&!task.holding)mousePairAt=tick;
+ const uint32_t stageAge=mousePair?tick-mousePairAt:waited;
  size_t ask=std::max(size_t(goal.preferred)*1024,size_t(log.netCost)+12288);
  const bool remote=op==BleInit||op==Pair;
  if(remote){
@@ -109,7 +114,7 @@ template<class Run,class Cancel> void attempt(Request& task,Kind op,Run run,Canc
  if(!ready||before.bytes<ask||before.largest<size_t(goal.block)*1024||shortDma){
   if(remote&&waited>=320&&(!task.failures||task.shortage))
    PocketScheduler::radioHandoff.ask();
-  if(waited<3200)return;
+  if(stageAge<3200)return;
   if(op==BleInit)memoryShort=!task.failures||task.shortage;
  }else if(task.shortage&&waited<850&&PocketScheduler::radioHandoff.requested()&&
           net50::connected()){
@@ -123,7 +128,7 @@ template<class Run,class Cancel> void attempt(Request& task,Kind op,Run run,Canc
   return;
  }else {
   if(op==BleInit)memoryShort=task.shortage=keyhost::memoryShort();
-  if(++task.failures<2 && waited<2800){
+  if(++task.failures<2 && stageAge<2800){
    if(task.shortage)PocketScheduler::radioHandoff.ask();
 
    native04::prepareRadio(size_t(goal.preferred+8)*1024,size_t(goal.block)*1024);
@@ -134,6 +139,7 @@ template<class Run,class Cancel> void attempt(Request& task,Kind op,Run run,Canc
  log.lastFailure=before;++log.misses;task.clear();fail();dirty=true;
 }
 void pump(){
+ if(stopping)return;
  if(wifi.active){
   if(wifi.stopTries){
    if(int32_t(millis()-wifi.next)<0)return;
@@ -190,12 +196,13 @@ void pump(){
  }
 }
 void setWifi(bool enabled){
+ if(stopping){stopping=false;lastNetwork=millis()-300;}
  windows50::need(enabled);
  if(enabled){if(!wifiOn)wifi.add();pump();}
  else {
   wifi.clear();
   if((wifiOn||resuming)&&!station04::stop()){
-   if(station04::started()){toast("Wi-Fi still active");return;}
+   if(station04::started()){wifiOn=true;windows50::need(true);dirty=true;toast("Wi-Fi still active");return;}
 
    toast("Wi-Fi off");
   }
@@ -203,6 +210,17 @@ void setWifi(bool enabled){
   wifiOn=scanning=joining=linked=false;
  }
  dirty=true;
+}
+void manualWifi(bool enabled){
+ if(enabled||!wifiOn||net50::idle()){setWifi(enabled);return;}
+ if(stopping)return;
+ stopping=true;
+ windows50::need(false);
+ net50::sleep();
+ wifi.clear();resetActions();
+ if(scanning)station04::scanCancel();
+ scanning=joining=silentRejoin=linked=false;
+ found=0;networks.reset();dirty=true;
 }
 void setBle(bool enabled){
  if(enabled){if(!keyhost::bleOn())ble.add();pump();}
@@ -221,6 +239,7 @@ void restore(bool wasWifi,bool wasConnected,bool wasBle){
  pump();
 }
 void otherNetwork(){
+ if(stopping)setWifi(true);
  if(wifiOn)inputs(SSID);else{manual=true;setWifi(true);}
 }
 void disconnect(){
@@ -228,14 +247,14 @@ void disconnect(){
  station04::disconnect();linked=joining=false;
 }
 }
-void toggleWifi(){radios::setWifi(!radios::wifiWanted());}
+void toggleWifi(){radios::manualWifi(!radios::wifiWanted());}
 void toggleBLE(){radios::setBle(!radios::bleWanted());}
 void scan(){
  if(scanning||joining||radios::joinReq.active)return;
  radios::find.add();radios::setWifi(true);
 }
 void join(const char* password){
- if(!wifiOn||!*ssid)return;
+ if(!wifiOn||radios::stopping||!*ssid)return;
  if(scanning){station04::scanCancel();scanning=false;}
  radios::find.clear();
  radios::joinReq.clear();radios::reconnectOnly=false;
@@ -245,6 +264,10 @@ void join(const char* password){
  radios::joinReq.add();toast("Connecting...");radios::pump();
 }
 void serviceNetwork(){
+ if(radios::stopping){
+  if(!net50::idle())return;
+  radios::setWifi(false);
+ }
  if(radios::pending())radios::pump();
  if(!wifiOn)return;
  if(scanning){

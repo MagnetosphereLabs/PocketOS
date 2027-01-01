@@ -32,6 +32,7 @@ void radio(bool wifi){
      keyhost::bleReady()?"Connected":connectedNow?"Linking...":on?"Not connected":"Off";
 
  if(wifi && radios::wifi.active)state="Starting...";
+ if(wifi && radios::stopping)state="Stopping...";
  if(!wifi && radios::ble.active)state="Starting...";
  const bool nameFocus=wifi&&linked&&page.selected==3;
  const bool ipFocus=wifi&&linked&&page.selected==4;

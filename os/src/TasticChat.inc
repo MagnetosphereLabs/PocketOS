@@ -76,7 +76,8 @@ static bool learnNode(const tastic::Node& n){
  }
  d.node[i]=n;
  if(!storeDirectory())return false;
- view().n=total();dirty=true;return true;
+ if(foreground()){view().n=total();dirty=true;}
+ return true;
 }
 static bool onText(uint32_t from,bool direct,const char* body,uint32_t packet){
  const int peer=nodeIndex(from);

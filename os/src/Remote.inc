@@ -172,7 +172,7 @@ static void tick(){
  }
  if(state==Start){
 
-  if(!radios::wifi.mouseRestore&&(!profile.full||now-lastTransition>=200))startBLE();
+  if(!radios::stopping&&!radios::wifi.mouseRestore&&(!profile.full||now-lastTransition>=200))startBLE();
   return;
  }
  if(state==Acquire&&radios::mouseRetry==radios::MouseRetry::Waiting)show(Drain);

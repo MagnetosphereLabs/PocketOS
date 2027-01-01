@@ -39,7 +39,7 @@ struct Mesh {
  mesh914::Channel group[Topics];
  mesh914::Contacts contacts;
  uint8_t packet[255]{};
- uint32_t deadline=0;
+ uint32_t deadline=0,pausedAt=0;
  unsigned queued=0;
  bool inFlight=false,advert=false,publicOK=false,ackFlight=false;
  uint8_t ackRetries=0,ackHolds=0;
@@ -103,18 +103,32 @@ static bool readMeshSettings(){
  return true;
 }
 bool listening(){return s&&s->powered;}
-static bool visible=false,waiting=false;
+bool sending(){return s&&s->panel!=Fault&&s->tx;}
+static bool visible=false,choosing=false,waiting=false;
+static uint8_t lastNetwork=0;
+static uint16_t counts[2]{};
+static uint32_t pressureAt=0;
 bool active(){return visible;}
+bool running(){return visible||s;}
+bool foreground(){return visible&&!choosing&&s;}
+bool backgroundPaused(){return s&&!foreground()&&(!s->powered||s->retryAt);}
+static unsigned unreadFor(unsigned mode){
+ if(!s||unsigned(s->tasticMode)!=mode)return counts[mode];
+ unsigned n=0;
+ for(const auto& m:s->book.info)n+=m.unread;
+ return n;
+}
+unsigned unread(){return unreadFor(0)+unreadFor(1);}
 
-bool advertKey(){return visible&&s&&s->panel==People&&s->book.mode==Direct;}
+bool advertKey(){return foreground()&&s->panel==People&&s->book.mode==Direct;}
 bool launch(){
  return cap914::radio()&&!messageTrip.pending&&!socialSearch()&&(!root||root->route==List);
 }
 
 static void detected(){
- if(page.p!=Messages||!root||!root->ui||active()||!launch())return;
+ if(page.p!=Messages||!root||!root->ui||running()||!launch())return;
  auto& v=view();
- if((v.screen==Invite&&!v.busy)||v.screen==List)
+ if((v.screen==Invite&&!v.busy&&!v.input[0]&&!v.invite[0])||v.screen==List)
   dispatch(Messages,List,0);
 }
 static void erase(void* p,size_t n){
@@ -169,6 +183,7 @@ static bool saveBook(){
  toast("Cannot save radio data");return false;
 }
 static void route(Panel p){
+ if(!foreground()){s->panel=p;dirty=true;return;}
  auto& v=view();
  if(p==SetRadioTime)s->clockTextPending=s->panel==Thread;
  s->panel=p;v.at=now;v.pos=v.scroll=v.wrap=0;v.changed=false;
@@ -192,6 +207,9 @@ static bool powerOn(){
 static bool start(){
  if(s->powered)return true;
  if(!band())return false;
+ if(s->mesh&&s->mesh->queued&&s->mesh->pausedAt){
+  s->mesh->deadline+=now-s->mesh->pausedAt;s->mesh->pausedAt=0;
+ }
  if(core()?(!s->mesh&&!bindMesh()):(!s->link&&!bindTastic()))return false;
  if(!powerOn()){
   cap914::end();
@@ -239,12 +257,13 @@ static bool append(int i,const char* text,uint32_t seq,bool own,uint32_t at=0,ui
  copy(m.preview,sizeof m.preview,text);
  if(!own){
   m.rssi=cap914::rssi();m.snr=cap914::snr();m.hasLevel=1;
-  if(blank||access50::locked()||(s->panel!=Thread&&s->panel!=Publish)||i!=current())m.unread=std::min(99,int(m.unread)+1);
+  if(!foreground()||blank||access50::locked()||(s->panel!=Thread&&s->panel!=Publish)||i!=current())m.unread=std::min(99,int(m.unread)+1);
  }else m.draft=0;
  if(!saveBook()){m=prev;cache[m.next%4]=savedHash;return false;}
  return true;
 }
 static bool draft(){
+ if(!foreground()||!root->ui)return true;
  auto& v=view();
  if((s->panel!=Thread&&s->panel!=Publish)||!v.changed)return true;
  auto& m=s->book.info[current()];
@@ -292,35 +311,66 @@ static void thread(int i){
  }
  focus(true);
 }
-static void picker(int index){
- waiting=false;
+static void releaseSession(){
  if(s){
+  counts[s->tasticMode]=unreadFor(s->tasticMode);
   stop();erase(&s->book,sizeof s->book);erase(&s->pending,sizeof s->pending);
   delete s;s=nullptr;
  }
  if(root->postPage<-1)discardPosts();
+ pressureAt=0;
+}
+static void picker(int index){
+ visible=choosing=true;waiting=false;
+ if(s&&(!band()||s->panel==Fault))releaseSession();
+ if(root->postPage<-1)discardPosts();
  auto& v=view();erase(&v,sizeof v);v.screen=AirView;v.option=index;v.at=now;
  dirty=true;
 }
-void open(){visible=true;picker(0);}
+void open(){picker(lastNetwork);}
+bool leaveView(){
+ if(!foreground())return !waiting;
+ if(!root->ui)return false;
+ switch(s->panel){
+  case People:case Leave:case Fault:return true;
+  case Thread:case Publish:return draft();
+  default:return false;
+ }
+}
+void hide(){
+ if(s&&(!band()||s->panel==Fault))releaseSession();
+ if(s)s->panel=People;
+ if(root->postPage<-1)discardPosts();
+ visible=choosing=waiting=false;lastNetwork=2;
+}
 void close(){
- if(root->ui){if(s)draft();picker(0);erase(&view(),sizeof(View));}
- else if(s){stop();erase(&s->book,sizeof s->book);erase(&s->pending,sizeof s->pending);delete s;s=nullptr;}
- visible=false;waiting=false;
+ if(visible&&root->ui){draft();erase(&view(),sizeof(View));}
+ releaseSession();
+ visible=choosing=waiting=false;lastNetwork=0;
 }
 bool text(){
- return s&&root->ui&&(s->panel==Name||s->panel==Join||s->panel==Thread||
+ return foreground()&&root->ui&&(s->panel==Name||s->panel==Join||s->panel==Thread||
    s->panel==ChannelName||s->panel==ChannelKey||s->panel==SetRadioTime||(s->panel==MeshEdit&&!s->setting));
 }
 
+static bool busy();
 static void choose(bool retry=false){
  auto& v=view();
  waiting=false;
+ if(v.option==2){openSocial();return;}
+ if(s&&int(s->tasticMode)==v.option&&s->panel!=Fault){
+  lastNetwork=v.option;choosing=false;
+  if(s->paused){s->paused=false;if(!start())return;}
+  route(People);return;
+ }
+ if(s&&s->panel!=Fault&&busy()){waiting=true;v.at=now;dirty=true;return;}
+ if(s)releaseSession();
  if(!retry&&!native04::prepareRadio(16384,4352)){
   waiting=true;v.at=now;dirty=true;return;
  }
  s=new(std::nothrow) Session;
  if(!s){native04::pressure(sizeof(Session)+4096);toast("Radio memory busy");return;}
+ choosing=false;lastNetwork=v.option;
  s->tasticMode=v.option==1;
  if(!loadBook()){fault("Radio data unavailable");return;}
  if(core()&&!readMeshSettings()){fault("Check MeshCore settings");return;}
@@ -388,32 +438,64 @@ static void recover(){
  s->retryAt=(now+(250u<<(2*s->attempts++)))|1u;
  dirty=true;
 }
-void tick(bool paused){
- if(!s){
-  if(waiting&&root->ui&&!paused&&now-view().at>=300){choose(true);return;}
-  if(root->ui&&profile.full&&!paused&&!blank&&now-view().at<215)dirty=true;
-  return;
+static void trimListener(){
+ if(foreground()||busy())return;
+ if(root->postPage<-1)discardPosts();
+ if(s->mesh){
+  for(unsigned i=FirstNode;i<Total;i++){
+   const auto& m=s->book.info[i];
+   if(m.sent&~m.delivered)return;
+  }
  }
- if(s->panel==Fault)return;
+ delete s->link;s->link=nullptr;delete s->mesh;s->mesh=nullptr;
+}
+void tick(bool paused){
+ if(choosing&&root->ui&&!paused){
+  if(waiting){
+   if(s&&(!busy()||s->panel==Fault)){choose();return;}
+   if(!s&&now-view().at>=300){choose(true);return;}
+  }
+  if(profile.full&&!blank&&now-view().at<215)dirty=true;
+ }
+ if(!s||s->panel==Fault)return;
  if(paused){
   if(s->powered){
    s->paused=true;
-   if(core()&&s->tx)finishMesh(false);
-   if(s->link&&s->link->inFlight){s->link->radio.failed(now);s->link->inFlight=false;}
-   stop();if(root->ui)draft();
+   if(s->mesh){
+    if(s->mesh->inFlight)finishMesh(cap914::txStatus()>0);
+    if(s->mesh->queued)s->mesh->pausedAt=now;
+    s->mesh->ackFlight=false;
+   }
+   if(s->link&&s->link->inFlight){
+    if(cap914::txStatus()>0)s->link->radio.sent(now);else s->link->radio.failed(now);
+    s->link->inFlight=false;
+   }
+   stop();draft();dirty=true;
+   if(!foreground()&&(ESP.getFreeHeap()<44000||ESP.getMaxAllocHeap()<12288))trimListener();
   }
   return;
  }
- if(s->paused){s->paused=false;if(!start())return;}
- auto& v=view();
+ if(!foreground()&&!busy()&&(!pressureAt||now-pressureAt>=350)){
+  pressureAt=now;
+  const auto freeBytes=ESP.getFreeHeap(),span=ESP.getMaxAllocHeap();
+  const bool reclaiming=linked&&net50::phase()==net50::Phase::Reclaiming;
+  if(!s->paused&&(freeBytes<10240||span<3072||reclaiming)){
+   s->paused=true;stop();
+   trimListener();dirty=true;return;
+  }
+  if(s->paused&&(freeBytes<20480||span<4352||reclaiming))return;
+ }else if(!foreground()&&s->paused&&!busy())return;
+ if(s->paused){s->paused=false;if(!start())return;dirty=true;}
  if(s->powered){
-  if(!blank&&s->panel==Thread&&!access50::locked()&&s->book.info[current()].unread){
+  if(foreground()&&!blank&&s->panel==Thread&&!access50::locked()&&s->book.info[current()].unread){
    s->book.info[current()].unread=0;saveBook();
   }
   if(!s->retryAt)cap914::poll(now);
   if(s->retryAt||!cap914::healthy()){recover();return;}
   if(core())tickMesh();else tickTastic();
  }
+ if(!foreground())return;
+ auto& v=view();
  if(s->panel==Leave&&!busy())route(People);
  const bool anim=s->tx&&!blank;
  if(v.listMotion&&now-v.listAt>=ListTime){v.listMotion=false;dirty=true;}
@@ -422,7 +504,13 @@ void tick(bool paused){
  }
 }
 bool back(){
- if(!s||!root->ui)return false;
+ if(!root->ui)return false;
+ if(choosing){
+  if(waiting){waiting=false;dirty=true;return true;}
+  if(sending()){toast("Finish sending first");return true;}
+  return false;
+ }
+ if(!s)return false;
  if(s->retryAt){if(draft())picker(!core());return true;}
  switch(s->panel){
  case SetRadioTime:if(s->clockTextPending){thread(s->selected);return true;}break;
@@ -448,9 +536,9 @@ void key(int k){
  auto& v=view();
  const int step=k==UP||k==LEFT?-1:k==DOWN||k==RIGHT?1:0;
  const bool enter=k==13;
- if(!s){
+ if(choosing){
   if(waiting)return;
-  if(step||k==9){v.option^=1;v.slideAt=now;v.at=now;dirty=true;}
+  if(step||k==9){v.option=(v.option+(step<0?2:1))%3;v.at=now;dirty=true;}
   else if(enter)choose();
   return;
  }
@@ -486,6 +574,7 @@ void key(int k){
   break;
  case MeshEdit:meshEditorKey(k,enter);break;
  case People:
+  if(k=='w'||k=='W'){openSocial();return;}
   if(k==9||k==LEFT||k==RIGHT){cycleMode();return;}
   if((k=='n'||k=='N')&&b.mode==Channels){
    if(b.topics>=Topics){toast("Leave a channel first");return;}
@@ -551,7 +640,7 @@ void key(int k){
    if(busy()){toast("Finish sending first");return;}
    s->fullWarned=false;if(core())forgetMesh();else forgetTastic();
   }break;
- case Leave:if(enter&&now-v.at>250){picker(!core());return;}break;
+ case Leave:if(enter&&now-v.at>250){const int mode=!core();releaseSession();picker(mode);return;}break;
  case IdentityCard:if(enter)route(People);break;
  case OwnCard:if(enter)radioSettings();break;
  default:tasticKey(k,step,enter);break;
@@ -641,7 +730,11 @@ static void conversation(){
 void draw(){
  auto& c=scene;
  if(!root->ui){spinner(120,70);return;}
- if(!s){if(waiting)spinner(120,70);else drawPicker();return;}
+ if(choosing||!s){
+  if(waiting&&s){center(64,"Finishing transmission",Bold,c.fg);c.hint("Esc = Cancel");}
+  else if(waiting)spinner(120,70);else drawPicker();
+  return;
+ }
  if(s->retryAt&&now-s->lastRecovery>200){
   center(64,"Restoring radio",Bold,c.fg);center(89,"Keeping your conversation open",Mini,c.muted);return;
  }

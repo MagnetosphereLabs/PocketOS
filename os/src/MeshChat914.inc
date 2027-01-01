@@ -271,14 +271,16 @@ static void finishMesh(bool success){
 
 }
 static void receivedMesh(unsigned i){
- auto& v=view();
-
- if((blank||access50::locked()||s->panel!=Thread||unsigned(current())!=i)&&
-    !audio::alarming()&&!planner::ringing()&&!quietMode()&&(!root->chirpAt||now-root->chirpAt>2500)){
+ if((!foreground()||blank||access50::locked()||s->panel!=Thread||unsigned(current())!=i)&&
+    !audio::alarming()&&!planner::ringing()&&!exclusive()&&!quietMode()&&(!root->chirpAt||now-root->chirpAt>2500)){
   adaptive912::beforeOutput();
   root->cue.request(root->pinned?info().chirp:0);root->chirpAt=now;
  }
- if((s->panel==Thread||s->panel==Publish)&&unsigned(current())==i){
+ if(!foreground()){
+  if(!blank&&!access50::locked()&&!quietMode()&&s->book.info[i].unread==1)
+   notify(apps::Notices::communications,core()?"New MeshCore message":"New Meshtastic message",apps::Priority::Action);
+ }else if((s->panel==Thread||s->panel==Publish)&&unsigned(current())==i){
+  auto& v=view();
   if(v.scroll||v.wrap)v.scroll++;
   focus();
  }else if(!blank&&!access50::locked()&&s->book.info[i].unread==1&&s->panel!=Publish){
@@ -318,8 +320,10 @@ static void readMesh(const uint8_t* bytes,unsigned n){
  if(frame.type==4&&count==Nodes)fullWarning();
  if(m.contacts.count()!=count){
   if(!syncNodes()){fault("Check contact storage");return;}
-  view().n=total();dirty=true;
-  if(s->panel==People&&b.mode==Channels)toast("MeshCore contact added");
+  if(foreground()){
+   view().n=total();dirty=true;
+   if(s->panel==People&&b.mode==Channels)toast("MeshCore contact added");
+  }
  }
  uint32_t when=0;
  if(auto id=m.contacts.delivered(&when)){

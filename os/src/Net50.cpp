@@ -1144,7 +1144,7 @@ void cancelJoin(){
  reject(nullptr);link50->step=Phase::Idle;link50->waitAt=0;
 }
 bool registered(){return link50&&link50->uid&&!link50->renew;}
-bool connected(){return link50&&link50->up;}
+bool connected(){return link50&&link50->up&&!link50->cancel;}
 bool supportsBlocks(){return connected()&&link50->blocks;}
 U self(){return link50?link50->uid.load():0;}
 bool pending(){return link50&&(link50->events.any()||link50->hintFrom.peer.load());}
@@ -1163,7 +1163,7 @@ bool send(const Command& c){
  }
  if(c.op==History&&(!c.local||!c.peer||c.peer==self()))return false;
  if(c.op==Register){
-  if((link50->run&&!countOnly())||registered()||link50->cmds.any()||
+  if((link50->run&&(!countOnly()||link50->cancel))||registered()||link50->cmds.any()||
      (self()?c.name[0]!=0:c.name[0]==0)||!permitted(c.name,strlen(c.name))||
      !c.text[0]||strlen(c.text)>InviteMax)return false;
   for(auto ch=c.text;*ch;++ch)if(*ch<32||*ch>126)return false;

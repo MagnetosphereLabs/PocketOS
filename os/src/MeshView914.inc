@@ -50,7 +50,11 @@ static void meshList(){
  int dx=glide(v.at);
  bool dm=b.mode==Direct;
  c.text(10+dx,33,core()?(dm?"MeshCore  /  Direct":"MeshCore"):(dm?"Meshtastic / Direct":"Meshtastic"),Nav,c.accent,134);
- if(dm)c.keys(230,33,core()?"A = Advertise":"A = Discover",c.fg,c.muted,90,2);
+ const unsigned texts=badge(Messages);
+ if(texts&&!quietMode()){
+  char pending[20];snprintf(pending,sizeof pending,"W = Wi-Fi (%u)",std::min(999u,texts));
+  c.keys(230,33,pending,c.fg,c.accent,90,2);
+ }else if(dm)c.keys(230,33,core()?"A = Advertise":"A = Discover",c.fg,c.muted,90,2);
  else if(core()&&customMesh(b.preset)){
   char label[20];unsigned k=meshTune(b.preset).khz;
   snprintf(label,sizeof label,"%u.%03u MHz",k/1000,k%1000);
@@ -80,24 +84,35 @@ static void meshList(){
    c.box(234,48+(60-h)*s->selected/(total()-1),2,h,c.accent,1);
   }
  }
- if(dm)c.hint(total()?"Enter Chat   I Keys   Del Forget   Tab List":core()?"Enter = Advertise   Tab = Channels":"Enter = Discover   Tab = Channels");
- else c.hint(s->selected?"N Join   R Radio   Del Leave   Tab Direct":core()?"N Join   P Name   R Region   Tab Direct":"N Join   P Name   R Radio   Tab Direct");
+ if(dm)c.hint(total()?"I Keys   Del Forget   Tab List   W Wi-Fi":core()?"Enter Advertise  Tab List  W Wi-Fi":"Enter Discover  Tab List  W Wi-Fi");
+ else if(s->selected)c.hint("N Join  Del Leave  Tab DM  W Wi-Fi");
+ else c.hint(core()?"N Join  P Name  R Region  Tab DM  W Wi-Fi":"N Join  P Name  R Radio  Tab DM  W Wi-Fi");
 }
 static void drawPicker(){
- auto& c=scene;auto& v=view();int dx=glide(v.at),selected=v.option;
- c.text(12+dx,33,"Choose a network",Nav,c.fg,167);
- c.text(228,33,"Off-grid",Mini,c.muted,60,2);
- int slide=v.slideAt?glide(v.slideAt)*2:0;
- c.box(7,47+selected*33+(selected?-slide:slide),226,30,c.accent,9);
- for(int i=0;i<2;i++){
-  const bool chosen=i==selected;
-  auto ink=chosen?c.focus:c.fg;
-  int y=62+i*33;
-  c.line(19,y+4,26,y-5,ink);c.line(26,y-5,33,y+3,ink);
-  if(!i)c.line(19,y+4,33,y+3,ink);
-  c.dot(19,y+4,2,ink);c.dot(26,y-5,2,ink);c.dot(33,y+3,2,ink);
-  c.text(46+(chosen?dx/2:0),y,i?"Meshtastic":"MeshCore",Bold,ink,163);
-  if(chosen){c.line(215,y-4,219,y,ink);c.line(215,y+4,219,y,ink);}
+ auto& c=scene;auto& v=view();int dx=glide(v.at);
+ c.text(12+dx,29,"Choose a network",Nav,c.fg,215);
+ const int selected=(v.option+1)%3;
+ c.box(7,40+selected*25,226,23,c.accent,8);
+ for(int i=0;i<3;i++){
+  const int mode=(i+2)%3;
+  const bool chosen=i==selected,radio=mode!=2;
+  const auto ink=chosen?c.focus:c.fg;
+  const int y=51+i*25;
+  if(radio){
+   c.line(18,y+4,25,y-5,ink);c.line(25,y-5,32,y+4,ink);
+   if(!mode)c.line(18,y+4,32,y+4,ink);
+   c.dot(18,y+4,2,ink);c.dot(25,y-5,2,ink);c.dot(32,y+4,2,ink);
+  }else{
+   c.arc(25,y+5,10,2,312,96,ink);c.arc(25,y+5,6,2,315,90,ink);c.dot(25,y+4,2,ink);
+  }
+  c.text(42+(chosen?dx/2:0),y,radio?(mode?"Meshtastic":"MeshCore"):"PocketOS",Bold,ink,111);
+  const unsigned count=radio?unreadFor(mode):badge(Messages);
+  const bool tuned=radio&&s&&int(s->tasticMode)==mode;
+  const char* label=!radio?"Wi-Fi":tuned&&backgroundPaused()?"Paused":"LoRa";
+  char state[20];
+  if(count)snprintf(state,sizeof state,"%s (%u)",label,std::min(999u,count));
+  c.text(211,y,count?state:label,Mini,chosen?ink:(count||tuned?c.accent:c.muted),73,2);
+  if(chosen){c.line(218,y-4,222,y,ink);c.line(218,y+4,222,y,ink);}
  }
  c.hint("Enter = Open    Esc = Back");
 }
