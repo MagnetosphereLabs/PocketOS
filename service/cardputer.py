@@ -1,3 +1,9 @@
+"""PocketOS communications. Private configuration, independent SQLite store.
+
+The factory adds only the /cardputer blueprint. A single process on this host
+owns the private loopback websocket listener via flock, even with preloading.
+Devices use no cookies. The isolated web console uses a separate server-side session.
+"""
 from __future__ import annotations
 import asyncio
 import base64
@@ -21,12 +27,15 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 
+# Keep source distributions empty. The admin sets the initial invitation.
+# Optional bootstrap for existing private hosts and offline fixtures only.
 INVITE_CODE = ""
 DEVICE_ROUTES=("register","challenge","session","profile","search","contacts","sync","messages","media","calls")
 PRIVATE_PORT = 37866
 DATA = Path(__file__).resolve().parent / ".cardputer-private"
 HOST = "mglabs.dev"
 LOG = logging.getLogger("cardputer")
+# Never enable frame dumps on this listener.
 _WIRE_LOG = logging.Logger("cardputer.protocol")
 _WIRE_LOG.addHandler(logging.NullHandler())
 _WIRE_LOG.disabled = True
@@ -85,6 +94,8 @@ CREATE INDEX IF NOT EXISTS pending_media ON chunk(b,committed,at);
 CREATE TABLE IF NOT EXISTS phone(
  id INTEGER PRIMARY KEY AUTOINCREMENT,a INTEGER,b INTEGER,state TEXT,deadline INTEGER);
 """
+# Independent of the website's own account system. Store no plaintext invite,
+# admin password, cookie, device secret or conversation content in these tables.
 SCHEMA += """
 CREATE TABLE IF NOT EXISTS pocket_invite(
  generation INTEGER PRIMARY KEY AUTOINCREMENT,salt BLOB NOT NULL,digest BLOB NOT NULL,
@@ -125,11 +136,19 @@ DECLINED_WAIT=7*DAY
 WITHDRAWN_WAIT=3600
 ADMIN_PATH="/cardputer/admin"
 COOKIE="pocket_admin"
+# Rolling failed-password windows, all workers combined. Correct logins
+# consume normal route capacity but never reset these counters.
 LOGIN_WINDOWS=(300,3600,DAY,7*DAY,30*DAY)
 LOGIN_LIMITS=(("ip",(5,10,18,30,50)),("subnet",(12,30,60,120,200)),("all",(40,120,300,900,2000)))
+# A sleeping device can check every minute. Allow three such devices
+# (129,600 joins in 30 days) even if they all need a full signed login on
+# every check. Failed invites and failed admin credentials are independent.
+# Live audio frames never count as new requests.
 ROUTE_WINDOWS=(1,60,3600,DAY,7*DAY,30*DAY)
 ROUTE_LIMITS={
     "admin":(12,120,900,3600,14000,42000),
+    # Global ceiling for unlinked reports. An IP-specific burst and refill
+    # gate runs in Nginx before it strips all original request headers.
     "count":(50,1500,20000,350000,2200000,9000000),
     "entry":(36,120,900,18000,120000,520000),
     "device":(80,2400,30000,100000,500000,1800000),
@@ -168,6 +187,7 @@ def _hash_invite(code,salt):
     return hashlib.scrypt(code,salt=salt,n=1<<14,r=8,p=1,dklen=32)
 
 def _match_invite(rows,code):
+    # One scrypt operation per distinct salt, usually one per installation.
     computed={}
     matched=0
     for generation,salt,digest,_ in rows:
@@ -223,6 +243,7 @@ def _credential(c,ip,username,password,secret):
     if not valid:
         c.execute("INSERT INTO pocket_failure VALUES(?,?,?)",(now,ip,_ip_block(ip)))
         wait=_login_wait(c,ip,now)
+        # No operation has run yet. Persist the failed check across all workers.
         c.commit()
         if wait:raise Problem("Too many attempts. Please wait.",429,wait)
         raise Problem("Incorrect username or password",403)
@@ -239,6 +260,8 @@ def _session(c,token,secret):
     return digest
 
 def _delete_account(c,uid):
+    # Delete both directions, including deliveries already queued for other
+    # users. A Pocket event's binary peer field is bytes 2..5, little endian.
     c.execute("PRAGMA secure_delete=ON")
     ids="SELECT id FROM msg WHERE a=? OR b=?"
     c.execute("DELETE FROM event WHERE uid=? OR substr(packet,3,4)=? OR mid IN ("+ids+")",
@@ -254,6 +277,8 @@ def _delete_account(c,uid):
     c.execute("DELETE FROM member WHERE id=?",(uid,))
 
 def _revoke(c):
+    # No ticket may outlive its invitation. A denied reconnect triggers the
+    # ordinary signed /session exchange, which can request reauthorization.
     c.execute("""DELETE FROM ticket WHERE NOT EXISTS(SELECT 1 FROM member m WHERE m.id=ticket.uid AND m.disabled=0)
         OR (COALESCE(
          (SELECT generation FROM pocket_grant g WHERE g.uid=ticket.uid),1)
@@ -314,6 +339,8 @@ def _month(seconds):
     return t.tm_year*100+t.tm_mon
 
 def _stats(c,now):
+    # All these figures are independent of any search and of each other.
+    # "Active" means a real social operation rather than a background login.
     current=_month(now)
     minute=now//60
     def seen(minutes):
@@ -344,6 +371,8 @@ class Store:
 
     @contextlib.contextmanager
     def tx(self):
+        # Autocommit explicit transactions. Rollback journal also works on
+        # distributions that still ship a pre-fix WAL implementation.
         c=sqlite3.connect(self.path,timeout=3,isolation_level=None)
         try:
             c.execute("BEGIN IMMEDIATE")
@@ -360,12 +389,14 @@ class Store:
             _cleanup(c,now)
             if scope=="count":ip="aggregate"
             elif scope!="admin":_ban_check(c,ip)
+            # Bound the number of keys even if paths or query strings vary.
             for seconds,cap in zip(ROUTE_WINDOWS,ROUTE_LIMITS[scope]):
                 self.budget(c,f"http:{scope}:{ip}:{seconds}",cap,seconds)
             if scope in ("entry","device"):
                 self.budget(c,f"route:{route}:{ip}",600 if scope=="entry" else 1800,60)
 
     def count_install(self,raw):
+        """Only the 17-byte report crosses this boundary. No call context."""
         if len(raw)!=17 or raw[0]!=1 or not any(raw[1:]):raise Problem()
         tag=hashlib.sha256(b"PocketOS install v1\0"+raw[1:]).digest()
         with self.tx() as c:
@@ -379,6 +410,7 @@ class Store:
             c.execute("INSERT OR REPLACE INTO pocket_install VALUES(?,?)",(tag,now))
 
     def live_policy(self,online,update):
+        """Batch ongoing authorization once per relay tick. Never run per frame."""
         if not online:return set()
         with self.tx() as c:
             denied={r[0] for r in c.execute("SELECT ip FROM pocket_ban")}
@@ -418,6 +450,29 @@ class Store:
         if increment:
             c.execute("INSERT OR REPLACE INTO budget VALUES(?,?,?)",(key,n+1,end))
 
+    @staticmethod
+    def _invite_pool(c,reserve=True,refund=None):
+        # One global slot returns every 3 seconds. The deadline is when all
+        # slots are free. n counts net reservations since the last full refill,
+        # so deadline - n*step identifies that cycle even across workers.
+        capacity,step=1200,3
+        if refund is not None:
+            # A slow check must never refund a later refill cycle.
+            c.execute("""UPDATE budget SET n=n-1,deadline=deadline-?
+                         WHERE k='invite:global' AND n>0 AND deadline-n*?=?""",
+                      (step,step,refund))
+            return
+        now=CLOCK()
+        row=c.execute("SELECT n,deadline FROM budget WHERE k='invite:global'").fetchone()
+        n,full=row if row and row[1]>now else (0,now)
+        # An old hourly window can owe at most one interval per failure.
+        full=min(full,now+n*step)
+        wait=full+step-now-capacity*step
+        if wait>0:raise Problem("Rate limited",429,wait)
+        if reserve:
+            c.execute("INSERT OR REPLACE INTO budget VALUES('invite:global',?,?)",(n+1,full+step))
+            return full-n*step
+
     def limit(self,key,n,interval,user=None):
         with self.tx() as c:
             if user is not None:self.account(c,user)
@@ -436,6 +491,8 @@ class Store:
         return nonce
 
     def signin(self,ip,raw,register):
+        # public signing point || public agreement point || nonce ||
+        # username-size || username || invite-size || invite || DER signature
         if len(raw)<PUB+32+2 or len(raw)>PUB+32+2+20+128+72:raise Problem()
         pub=raw[:PUB]; nonce=raw[PUB:PUB+32]
         n=raw[PUB+32]; pos=PUB+33+n
@@ -456,10 +513,13 @@ class Store:
         except InvalidSignature:
             raise Problem("Invalid signature",401) from None
         if register:
-            limits=(("invite:"+ip,10,DAY),("month:"+ip,200,30*DAY),("invite:global",200,3600),
+            # One reservation per attempt serializes concurrent workers. Only
+            # failures remain charged. Keep the original 10/day IP cap.
+            limits=(("invite:"+ip,10,DAY),("month:"+ip,200,30*DAY),
                     ("invite-week:"+ip,45,7*DAY))
             with self.tx() as c:
                 for k,cap,span in limits:self.budget(c,k,cap,span)
+                cycle=self._invite_pool(c)
                 rows=_invites(c)
                 if not rows and INVITE_CODE and not c.execute("SELECT 1 FROM pocket_retired").fetchone():
                     salt=secrets.token_bytes(16)
@@ -470,9 +530,11 @@ class Store:
             if not generation:
                 with self.tx() as c:
                     for k,cap,span in limits:self.budget(c,k,cap,span,False)
+                    self._invite_pool(c,reserve=False)
                 raise Problem("Invalid invite code",403)
             with self.tx() as c:
                 for k,_,_ in limits:c.execute("UPDATE budget SET n=max(0,n-1) WHERE k=?",(k,))
+                self._invite_pool(c,refund=cycle)
         token=secrets.token_hex(32)
         with self.tx() as c:
             _ban_check(c,ip)
@@ -509,6 +571,9 @@ class Store:
     @staticmethod
     def post(c,uid,data,mid=0):
         c.execute("INSERT INTO event(uid,mid,packet) VALUES(?,?,?)",(uid,mid,data))
+        # Keep undelivered key exchanges until an ACK or the conversation
+        # retention limit removes the row. Losing the event alone could
+        # strand an old inbox key indefinitely. Other events stay bounded.
         c.execute("""DELETE FROM event WHERE uid=? AND id<=(
             SELECT id FROM event WHERE uid=? ORDER BY id DESC LIMIT 1 OFFSET 1024)
             AND NOT EXISTS(SELECT 1 FROM envelopes e WHERE e.mid=event.mid AND length(e.recipient)=69)""",(uid,uid))
@@ -532,9 +597,13 @@ class Store:
     @staticmethod
     def pending_keys(c,uid):
         waiting=c.execute("SELECT 1 FROM msg m JOIN envelopes e ON m.id=e.mid WHERE m.b=? AND length(e.recipient)=69 LIMIT 1",(uid,)).fetchone()
+        # Let a recording finish under the point that was advertised when
+        # its upload began. Abandoned transfers cannot delay future rotation.
         return waiting or c.execute("SELECT 1 FROM chunk WHERE b=? AND committed=0 AND at>=? LIMIT 1",(uid,CLOCK()-120)).fetchone()
 
     def publish(self,uid,previous,data):
+        # Compare-and-swap within the same transaction as message acceptance.
+        # Never orphan an outstanding packet even if it arrived during rekey.
         if previous>=0xffffffff or not 60+65+8<=len(data)<=60+65+72:raise Problem()
         sealed,signed=data[:60],data[60:]
         _pub(signed[:65])
@@ -590,6 +659,8 @@ class Store:
 
     @staticmethod
     def stop_request(c,sender,recipient,withdrawn):
+        # Never re-arm a decline on retries. A withdrawal can race a decline
+        # from an already displayed request. The recipient's decision wins.
         deadline=CLOCK()+(WITHDRAWN_WAIT if withdrawn else DECLINED_WAIT)
         c.execute("""INSERT OR REPLACE INTO pocket_request_wait VALUES(?,?,?,?)""",
                   (sender,recipient,deadline,int(withdrawn)))
@@ -597,6 +668,8 @@ class Store:
                   (recipient,bytes((INCOMING,REQUEST))+U.pack(sender)))
 
     def block(self,c,uid,peer):
+        # The same transaction also guards requests, uploads, ACKs and calls.
+        # A simultaneous block from the other side remains independently valid.
         related=self.related(c,uid,peer)
         if not (related or self.blocked(c,uid,peer) or self.request_wait(c,peer,uid)):
             raise Problem("Contact unavailable",409)
@@ -608,6 +681,9 @@ class Store:
         if not related:return
         c.execute("DELETE FROM friend WHERE (a=? AND b=?) OR (a=? AND b=?)",pair)
         c.execute("DELETE FROM chunk WHERE committed=0 AND ((a=? AND b=?) OR (a=? AND b=?))",pair)
+        # Cancel outstanding deliveries. A negative receipt leaves the sender's
+        # archive intact but cannot be read or restored by the recipient after
+        # a later friendship. Retire any undelivered inbox key with its event.
         c.execute("""UPDATE msg SET receipt=-1 WHERE ((a=? AND b=?) OR (a=? AND b=?))
                      AND id IN (SELECT mid FROM event WHERE uid IN (?,?) AND mid!=0)""",(*pair,uid,peer))
         c.execute("""UPDATE envelopes SET recipient=x'' WHERE length(recipient)=69 AND mid IN
@@ -619,13 +695,16 @@ class Store:
             c.execute("UPDATE phone SET state='closed',deadline=? WHERE id=?",(CLOCK(),call))
             self.post(c,uid,packet(ENDED,END,peer,call,data="Ended"))
             self.post(c,peer,packet(ENDED,END,uid,call,data="Ended"))
+        # Old clients understand an ordinary removal. No block status or
+        # username travels to the other device. The owner can resync after a
+        # dropped reply without silently restoring the contact.
         self.post(c,uid,packet(REMOVED,REMOVE,peer))
         self.post(c,peer,packet(REMOVED,REMOVE,uid))
 
     @staticmethod
     def envelope(c,mid,own):
         r=c.execute("SELECT sender,recipient FROM envelopes WHERE mid=?",(mid,)).fetchone()
-        if not r:return 0,b""
+        if not r:return 0,b""  # history written by older firmware
         key=r[0] if own else r[1]
         return (2 if len(key)==60 else 4),key
 
@@ -656,6 +735,8 @@ class Store:
                     else:c.execute("DELETE FROM pocket_block WHERE owner=? AND peer=?",(uid,p))
                 total=c.execute("SELECT count(*) FROM pocket_block WHERE owner=?",(uid,)).fetchone()[0]
                 if op!=BLOCKS:return [result(extra=total)]
+                # Six bounded names per response. Keep suspended contacts
+                # visible to their blocker so unblocking never needs them online.
                 offset=(min(i,max(0,total-1))//BLOCK_PAGE)*BLOCK_PAGE
                 rows=c.execute("""SELECT b.peer,m.name FROM pocket_block b JOIN member m ON m.id=b.peer
                         WHERE b.owner=? ORDER BY b.id DESC LIMIT ? OFFSET ?""",(uid,BLOCK_PAGE,offset))
@@ -846,6 +927,8 @@ def limit_command(store,user,raw):
             store.limit("u%d.%d"%(user,op),per,86400 if op==REQUEST else 600 if op in (VOICE,MAIL) else 60,user)
 
 class Relay:
+    # A single asyncio loop multiplexes every live device. Only DB operations
+    # run in the shared executor. Audio never touches SQLite or Redis.
     def __init__(self,store):
         self.store=store
         self.peers={}
@@ -856,6 +939,8 @@ class Relay:
     async def refresh(self):
         async with self.lock:await self._refresh()
     async def block(self,user,peer,raw,ip):
+        # A concurrent refresh must never reinstall a pre-block call snapshot
+        # after the owner's confirmation. Audio routing itself stays DB-free.
         async with self.lock:
             result=await asyncio.to_thread(self.store.data,user,raw,ip)
             for uid,other in ((user,peer),(peer,user)):
@@ -886,6 +971,7 @@ class Relay:
                 if r:
                     i,peer,state,name,receiving,pub=r
                     kind=ACTIVE if state=="active" else (OFFER if receiving else CALLING) if state=="offer" else (OFFER if receiving else RINGING)
+                    # The callee already showed the UI before confirming ring.
                     if not (receiving and state=="ring" and p.rang==i):
                         if receiving:p.rang=i
                         p.queue(packet(kind,CALL,peer,i,name=name,data=pub))
@@ -894,6 +980,8 @@ class Relay:
             try:
                 if self.peers or self.calls: await self.refresh()
                 if self.peers:
+                    # One index scan for the whole population rather than a
+                    # transaction for every idle socket on every wake.
                     pending=await asyncio.to_thread(self.store.ready_users)
                     for u in pending:
                         p=self.peers.get(u)
@@ -965,6 +1053,9 @@ class Peer:
         self.audio=deque((entry for entry in self.audio if entry[1][2:6]!=target),maxlen=2)
         def keep(frame):
             if frame[0]==EVENT and frame[7:11]==target:
+                # A queued event hasn't left the relay, so no ACK can arrive.
+                # If it was already sent, keep the one-in-flight contract. Its
+                # late ACK finds no DB row and releases the slot as usual.
                 if self.pending==U.unpack_from(frame,1)[0]:self.pending=0
                 return False
             return frame[0] not in (HELLO,HINT,OFFER,CALLING,RINGING,ACTIVE,QUALITY) or frame[2:6]!=target
@@ -1002,11 +1093,15 @@ class Peer:
         now=time.monotonic()
         if now-self.epoch>=1:self.epoch=now;self.frequency=0
         self.frequency+=1
+        # Encrypted transfers can send 750 small chunks per minute of voice.
+        # Pace them separately from control packets and 50 Hz live audio.
         if self.frequency>160:
             if raw and (raw[0]==UPLOAD or raw[:2]==bytes([OK,DOWNLOAD])):
                 await asyncio.sleep(max(0,1-(now-self.epoch)))
             else:
                 await self.ws.close(1008);return
+        # All ordinary wire packets are at least 23 bytes. A supported
+        # device may reuse an idle encrypted link instead of a second TLS slot.
         if len(raw)==17 and raw[0]==1:
             if now<self.next_count:return
             self.next_count=now+240
@@ -1016,6 +1111,8 @@ class Peer:
             except (sqlite3.Error,Problem,OSError):pass
             return
         if now>self.renew:
+            # A live authenticated stream is a lease. Recheck account state
+            # in place, independent of expiration of the initial HTTP ticket.
             def validate():
                 with self.relay.store.tx() as c:
                     self.relay.store.account(c,self.user)
@@ -1026,6 +1123,8 @@ class Peer:
         k,op,p,i,l,_,_,_,data=unpack(raw)
         if op>=BLOCK and k!=OK:raise Problem()
         if k==HINT:
+            # Drop instead of queueing typing for an offline or busy device.
+            # A pulse only reports activity. It never carries draft text.
             if now<self.hint_after or op!=TYPING or i>1 or len(raw)!=WIRE.size:return
             self.hint_after=now+0.25
             dst=self.relay.peers.get(p)
@@ -1046,6 +1145,8 @@ class Peer:
             if self.hello and self.hello[0]==i:return
             self.hello=(i,packet(HELLO,CALL,self.user,i,data=data))
             dst=self.relay.peers.get(p)
+            # Announce both points exactly once, after both callers are
+            # online. Reconnection creates a fresh Peer and hello.
             if dst and dst.initialized and dst.last and dst.last[0]==i and dst.hello and dst.hello[0]==i:
                 dst.queue(self.hello[1])
                 self.queue(dst.hello[1])
@@ -1089,6 +1190,8 @@ class Peer:
             revision=self.revision
             result=await asyncio.to_thread(self.relay.store.data,self.user,raw,self.ip)
             if revision!=self.revision and op in (REQUEST,ACCEPT,SEARCH):
+                # A previous lookup may have completed in a worker just before
+                # the block. Never resurrect a profile after its removal push.
                 other=unpack(result[0])[2]
                 def withdrawn():
                     with self.relay.store.tx() as c:return self.relay.store.blocked(c,self.user,other)
@@ -1132,6 +1235,8 @@ async def _run(store,bound):
 _guard=threading.Lock()
 _pid=None
 def _ensure_relay(store):
+    # Called on demand *after* Gunicorn fork. Every process which has served
+    # a handshake can take over the single listener after a worker reload.
     global _pid
     with _guard:
         if _pid==os.getpid():return
@@ -1167,6 +1272,7 @@ def _summary(c,body):
         raise Problem("Choose a valid filter")
     now=CLOCK()
     args={"first":now//DAY-days+1,"q":query.strip().lower(),"kind":kind}
+    # Only aggregate counts, never message bodies or contact lists.
     stats="""WITH recent AS (
         SELECT uid,ip,n,at FROM pocket_activity
         WHERE day>=:first AND (:kind='' OR kind=:kind)
@@ -1354,6 +1460,7 @@ def _console(store,ip):
     except (sqlite3.Error,OSError):return _console_error(Problem("Please try again shortly.",503,10))
 
 
+# Inline assets are intentional. A self-hosted deployment needs one module.
 ADMIN_PAGE=r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="pocket-entry" content="@ENTRY@"><meta name="robots" content="noindex,nofollow"><title>PocketOS · Service admin</title>
@@ -1664,6 +1771,7 @@ load(0);
 
 
 def install(app,csrf,limiter,get_client_ip):
+    """Register isolated device endpoints, leaving existing website hooks intact."""
     from flask import Blueprint,Response,request
     global LOG
     LOG=app.logger
@@ -1681,6 +1789,8 @@ def install(app,csrf,limiter,get_client_ip):
         r.headers["Cache-Control"]="no-store"
         if retry:r.headers["Retry-After"]=str(retry)
         return r
+    # Exact known paths share ceilings by traffic class. Unknown URLs are
+    # charged to one bounded bucket, even on standalone installs.
     @app.before_request
     def pocket_gate():
         if not (request.path=="/cardputer" or request.path.startswith("/cardputer/")):return
@@ -1747,10 +1857,13 @@ def install(app,csrf,limiter,get_client_ip):
     def pocket_admin():
         return _console(store,clientIP(get_client_ip()))
     csrf.exempt(bp)
+    # The app's Flask-Limiter defaults and global abuse/capacity gates continue
+    # to apply. More-specific quotas in the dedicated Store span all workers.
     app.register_blueprint(bp)
 
 
 def create_app():
+    """Optional standalone WSGI entry point behind the loopback Nginx proxy."""
     from flask import Flask, request
     from flask_wtf.csrf import CSRFProtect
     site = Flask("pocket_relay", static_folder=None)
